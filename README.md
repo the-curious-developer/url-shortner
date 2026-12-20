@@ -241,3 +241,895 @@ For a fixed amount of total CPU/memory (e.g. 8 cores), running many small contai
 * **More, smaller containers:** simpler per-container logs/debugging (each container's logs come from just one worker); smaller blast radius if one container is lost; slightly more fixed overhead per container (Gunicorn master, Python runtime, base image — typically tens of MB, not hundreds).
 * **Fewer, larger containers:** can share preloaded application memory across workers in the same container (Gunicorn's preload option), so memory overhead is somewhat lower; a second worker in the same container can keep serving other requests while the first is stuck on a slow one (the slow request itself isn't made faster — just isolated from blocking everything else behind it).
 * At this project's traffic levels, the choice doesn't materially matter — six single-worker containers is a perfectly reasonable, simple default.
+
+
+
+# URL Shortener — Low-Level Design
+
+### Complete LLD interview flow
+
+| Step | Heading | What to do |
+|---|---|---|
+| 1 | Understand the problem | Clarify the objective, scope, actors and primary operations before proposing a design. |
+| 2 | Requirement gathering | Establish functional requirements, important non-functional requirements and constraints. |
+| 3 | Identify entities and domain models | Identify the business objects, their attributes, relationships and lifecycles. |
+| 4 | Define class responsibilities | Identify the classes and assign each a clear responsibility. |
+| 5 | Design relationships and interfaces | Establish object relationships, dependencies and necessary abstractions. |
+| 6 | Define API and method signatures | Define external APIs and internal class contracts, including input, output and important errors. |
+| 7 | Design object interactions | Walk through important use cases and how the objects collaborate. |
+| 8 | Edge Cases, Trade-offs, Concurrency, and Future Enhancements | Challenge the design with failures, simultaneous requests, correctness concerns, trade-offs and future enhancements. |
+| 9 | Apply design principles and patterns | Evaluate SOLID, extensibility and justified design patterns. |
+| 10 | Machine coding / implementation | Implement the agreed design, wire dependencies and test the behavior. |
+
+## URL Shortener: actual interview design
+
+### 1. Understand the problem — Completed
+
+Design a URL Shortener that allows users to create a short URL pointing to an original long URL. When someone accesses the short URL, the system resolves the short code and redirects them to the original URL if the mapping is valid.
+
+The problem also includes managing the link's lifecycle and recording click information.
+
+**Interview scope**
+
+- Focus on low-level, object-oriented design rather than a full distributed-system architecture.
+- Discuss the important domain entities, class boundaries, dependencies, and business contracts.
+- The user service, authentication/login internals, and all user-related classes are out of scope; we only use the user ID where needed.
+- With a one-hour interview limit, prioritize service contracts. Keep controller and repository method details at a higher level unless an important correctness issue requires closer discussion.
+
+### 2. Requirement gathering — Completed
+
+#### Functional requirements
+
+| Requirement | Discussed behavior |
+|---|---|
+| Create a short URL | Authenticated users can create a short URL from an original long URL. |
+| Generate a short code | Provide a generated code if a custom alias is not supplied. |
+| Custom aliases | Support optional user-provided aliases; reject an alias that is already taken. |
+| Resolve a short URL | Find the mapping using the short code and redirect to the original URL. |
+| Expiry | Support an optional expiry date; creation with a past expiry must fail. Expired links must not redirect. |
+| Update a mapping | Allow the owner to change the target URL or expiry. |
+| Soft-delete a mapping | Mark it deleted rather than physically removing it. A deleted link must not redirect and returns not found (404). |
+| Track clicks | Only successful redirects generate click events. Store source, referrer, country and the server-generated click timestamp. |
+| View click history | Retrieve the click-event history and total number of clicks for a link. The external analytics discussion included the first 10 entries and pagination. |
+| Ownership | Verify the requesting user's identity against the mapping owner before update or deletion. |
+
+#### Non-functional requirements
+
+- **Availability (reads):** Prioritize high availability for URL resolution/read operations.
+- **Latency:** Redirects should be fast.
+- **Consistency (writes):** Accept eventual consistency for writes; an updated mapping may take a few seconds to propagate, during which reads may still redirect to the previous destination.
+- **Uniqueness:** A taken alias must be rejected; code uniqueness is required. The detailed mechanism and its interaction with eventual consistency are to be validated when discussing concurrency.
+- **Maintainability:** Use clear responsibilities and dependency boundaries so that persistence can change without forcing changes to the service layer.
+- **Extensibility:** The design should remain modular, without unnecessary abstractions.
+
+#### Scope boundary
+
+User management and the internals of the user service are not part of this design. We use the user's ID where ownership is needed. Analytics is limited to basic click history and total count; richer analytics are out of scope. The generation strategy is Base62 encoding of an allocated numeric ID (steps 4–7). Detailed implementation and failure handling remain pending.
+
+**Outcome:** The system behavior and the important business constraints are established.
+
+### 3. Identify entities and domain models — Completed
+
+The two core domain entities identified are **URLMapping** and **ClickEvent**.
+
+A user is referenced through an ID; we are not designing a separate User entity or user service in this interview.
+
+#### URLMapping
+
+Represents the association between a short code and the original destination, including ownership and lifecycle information.
+
+| Attribute / concept | Purpose |
+|---|---|
+| ID | Identifies an individual URL mapping. |
+| Short code | The code through which a shortened URL is resolved; a custom alias can be used as the short code. |
+| Long URL | Original destination. |
+| Owner user ID | Identifies the user who owns the mapping. |
+| Expiry | Optional point after which the mapping cannot be resolved. |
+| Creation timestamp | Time the mapping was created. |
+| Deletion status | Represents a soft-deleted mapping. |
+
+The attribute labels are readable whiteboard notation for the concepts discussed, not a finalized persistence schema or exact Python field-name specification.
+
+#### ClickEvent
+
+Represents an individual recorded access to a short URL.
+
+| Attribute / concept | Purpose |
+|---|---|
+| URLMapping reference | Identifies the URL mapping to which the event belongs. |
+| Source | Source information associated with the click. |
+| Referrer | Referrer information associated with the click. |
+| Country | Country of origin. |
+| Click timestamp | Event time, generated on the server. |
+
+Click events are **append-only**. We discussed creating and retrieving them, not updating or deleting them.
+
+#### Domain relationship diagram
+
+```text
++-------------------------+              +-------------------------+
+|        URLMapping       |              |        ClickEvent       |
++-------------------------+              +-------------------------+
+| id                      | 1       0..* | mapping reference       |
+| short code / alias      |--------------| source                  |
+| long URL                |              | referrer                |
+| owner user ID           |              | country                 |
+| expiry (optional)       |              | click timestamp         |
+| creation timestamp      |              +-------------------------+
+| deletion status         |
++-------------------------+
+```
+
+- One URLMapping can have zero or many ClickEvents.
+- Each ClickEvent belongs to exactly one URLMapping.
+- A newly created mapping may have no clicks.
+
+This is a domain-level relationship diagram. Controller, service and repository classes are not domain entities.
+
+**Outcome:** We know the business objects and their association before designing the application classes.
+
+### 4. Define class responsibilities — Completed
+
+We chose the controller–service–repository structure as a familiar application architecture, while keeping the domain entities distinct from the classes that operate on them.
+
+#### URLMappingController
+
+- Receives the requests concerning URL mappings.
+- Extracts request parameters and the relevant user context.
+- Performs HTTP/request-level handling and forwards inputs to URLMappingService.
+- Converts service outcomes into HTTP responses, including redirect responses where applicable.
+- Does not own short-code generation or persistence logic.
+
+#### URLMappingService
+
+Owns the URL mapping business operations:
+
+- Create a short URL, using an optional custom alias and expiry.
+- Resolve a short code to a valid mapping.
+- Validate URL and expiry inputs.
+- Enforce the owner check for update and soft deletion.
+- Update the target URL or expiry.
+- Soft-delete a mapping with idempotent behavior.
+- Coordinate with the repository abstraction and delegate generated codes to ShortCodeGenerator.
+
+#### Helper / utility classes
+
+**ShortCodeGenerator**
+- Coordinates short-code generation: obtains a unique numeric ID from CounterRepository, delegates encoding to Base62Converter, and returns the resulting string.
+- Does not implement database access or the encoding algorithm itself.
+- URLMappingService calls this helper only when no custom alias is supplied.
+
+**Base62Converter**
+- Pure conversion helper: converts a nonnegative integer into a Base62 string using a fixed alphanumeric alphabet.
+- No database dependency or counter management. Encoding is deterministic and does not itself allocate unique IDs.
+
+#### CounterRepository
+
+- Repository interface responsible for allocating unique numeric IDs through one atomic operation, not separate reads and writes.
+- InMemoryCounterRepository uses a dictionary-backed counter for machine coding; use a shared instance within the process.
+- A future DatabaseCounterRepository can allocate IDs using an atomic counter update or reserve disjoint batches (e.g. 1,000 IDs) for local consumption. Detailed locking, thread safety and range management are deferred to step 8.
+
+#### URLMappingRepository
+
+- Encapsulates data access related to URLMapping.
+- Allows the service to store, retrieve and modify mappings without knowing the database implementation.
+- Exposes a repository interface; the concrete implementation deals with persistence.
+
+#### ClickEventService
+
+- Creates individual click events with server-generated timestamps.
+- Retrieves click-event history and total count.
+- Works with the ClickEventRepository abstraction.
+- Does not expose update or delete operations for append-only events.
+
+#### ClickEventRepository
+
+- Encapsulates persistence and retrieval of click events.
+- Keeps storage-specific details outside the service.
+
+#### Analytics controller
+
+- Handles external requests for click history/analytics.
+- Calls ClickEventService and translates the result into the external response.
+- There is no public click-event creation controller: recording a click is an internal consequence of accessing a short URL.
+
+#### Router
+
+Routes HTTP requests to the appropriate controller. Routing is not where the domain business logic belongs.
+
+**Whiteboard — layer responsibilities**
+
+```text
++--------------------------------+
+|             Router             |
++--------------------------------+
+| Match HTTP request             |
++--------------------------------+
+                 |
+                 v
++--------------------------------+
+|           Controller           |
++--------------------------------+
+| HTTP input / output            |
++--------------------------------+
+                 |
+                 v
++--------------------------------+
+|            Service             |
++--------------------------------+
+| Business logic                 |
++--------------------------------+
+                 |
+                 v
++--------------------------------+
+|           Repository           |
++--------------------------------+
+| Data access                    |
++--------------------------------+
+```
+
+**Whiteboard — concrete class responsibilities and dependencies**
+
+```text
+Router
+  |---> URLMappingController
+  |       +---> URLMappingService
+  |               |---> URLMappingRepository <<interface>>
+  |               |       <--- implements: Concrete mapping repository
+  |               +---> ShortCodeGenerator
+  |                       |  create_short_code() -> str
+  |                       |---> CounterRepository <<interface>>
+  |                       |       get_next_id() -> int
+  |                       |       <--- implements: InMemoryCounterRepository (dictionary)
+  |                       |       <--- implements: DatabaseCounterRepository (future)
+  |                       +---> Base62Converter
+  |                               convert_to_base62(number: int) -> str
+  +---> Analytics controller
+          +---> ClickEventService
+                  +---> ClickEventRepository <<interface>>
+                          <--- implements: Concrete click repository
+```
+
+**Outcome:** Each class has a defined role; the controllers are thin and the business rules live in the services.
+
+### 5. Design relationships and interfaces — Completed
+
+#### Application-level class dependencies
+
+```text
+Router
+  |---> URLMappingController
+  |       +---> URLMappingService
+  |               |---> URLMappingRepository <<interface>>
+  |               |       <--- implements: Concrete mapping repository
+  |               +---> ShortCodeGenerator
+  |                       |  create_short_code() -> str
+  |                       |---> CounterRepository <<interface>>
+  |                       |       get_next_id() -> int
+  |                       |       <--- implements: InMemoryCounterRepository (dictionary)
+  |                       |       <--- implements: DatabaseCounterRepository (future)
+  |                       +---> Base62Converter
+  |                               convert_to_base62(number: int) -> str
+  +---> Analytics controller
+          +---> ClickEventService
+                  +---> ClickEventRepository <<interface>>
+                          <--- implements: Concrete click repository
+
+Behavioral link (not a call sequence):
+[Successful URL resolution] -- triggers --> [Click event recording]
+The collaborating call sequence is documented in step 7.
+```
+
+The repository boxes are interface contracts. Concrete repository names are descriptive placeholders; we have not selected the storage implementation.
+
+#### Short-code generation dependencies
+
+```text
+URLMappingService
+  |---> URLMappingRepository (interface)
+  |
+  +---> ShortCodeGenerator (helper)
+          |---> CounterRepository (interface)
+          |       ^-- InMemoryCounterRepository (dictionary)
+          |       ^-- DatabaseCounterRepository (future)
+          +---> Base62Converter (helper)
+```
+
+Base62 was chosen for compact, URL-friendly, deterministic encoding of unique numeric IDs. The generator coordinates both dependencies; the converter remains independent of persistence. Sequential codes are predictable, and custom aliases can still conflict with generated codes.
+
+#### Interface decision
+
+The interfaces we identified for this design are:
+
+- **URLMappingRepository**
+- **ClickEventRepository**
+- **CounterRepository**
+
+Services depend on these abstractions rather than concrete storage classes. This decouples business logic from persistence and allows repository implementations to be substituted for testing or different storage mechanisms.
+
+We did not introduce controller or service interfaces merely to demonstrate a design pattern.
+
+#### Distinguish the relationships
+
+| Relationship | Interpretation |
+|---|---|
+| URLMapping → ClickEvent | Domain association, one-to-many. |
+| Router → Controller | Routes to the controller. |
+| URLMappingController → URLMappingService | Controller depends on the service. |
+| Analytics controller → ClickEventService | Analytics controller depends on the service. |
+| URLMappingService → URLMappingRepository | Service depends on a repository interface. |
+| ClickEventService → ClickEventRepository | Service depends on a repository interface. |
+| URLMappingService → ShortCodeGenerator | Delegates generated short codes. |
+| ShortCodeGenerator → CounterRepository | Allocates a unique numeric ID. |
+| ShortCodeGenerator → Base62Converter | Delegates encoding. |
+| Concrete repository → Repository interface | Concrete implementation realizes the interface. |
+
+Successful URL resolution triggers click recording; rejected resolutions do not generate click events. Step 7 establishes asynchronous click recording for valid resolutions.
+
+**Outcome:** We have established model associations, layer dependencies and the three repository interfaces.
+
+### 6. Define API and method signatures — Completed (agreed interview scope)
+
+We discussed the public API operations and the internal service-level contracts. At this stage, the important issue is the business boundary: inputs, outputs and expected business behavior. We intentionally did not exhaustively specify controller and repository methods within the one-hour interview.
+
+#### A. External API operations
+
+| HTTP operation | Input | Successful behavior |
+|---|---|---|
+| POST — Create URL | Long URL, optional custom alias, optional expiry | Returns a newly created shortened URL. |
+| GET — Resolve URL | Short code | Redirects to the original URL if the mapping is active. |
+| PATCH — Update URL | Short code, allowed changes, authenticated owner context | Updates the mapping. |
+| DELETE — Soft-delete URL | Short code, authenticated owner context | Marks the mapping deleted; repeated deletion is harmless. |
+| GET — Click analytics/history | Short code; pagination for external history | Returns total clicks and a page of events (first 10 entries discussed). |
+
+Operation names and HTTP verbs capture our discussed API behavior. The exact route strings and naming conventions are not asserted as finalized interview decisions.
+
+#### B. URLMappingService — internal method contracts
+
+The following is whiteboard-style method-contract notation, not final Python code. Names for URLMapping operations are descriptive; exact input classes and unconfirmed return types are intentionally not invented.
+
+```text
+URLMappingService
+  createShortURL(long_url, expiry?, custom_alias?) -> URLMapping
+      [authenticated owner context; exact passing convention not finalized]
+  resolveShortURL(short_code, click_metadata) -> URLMapping
+  updateURLMapping(short_code, owner_user_id, allowed_changes) -> URLMapping
+      [allowed changes: target URL or expiry]
+  softDeleteURLMapping(short_code, owner_user_id) -> return type not finalized
+
+ClickEventService
+  createClickEvent(short_code, source, referrer, country) -> return type not finalized
+      [timestamp generated by the server]
+  getClickEvent(short_code, authenticated_user_id, pagination) -> (list of ClickEvent, total count: int)
+```
+
+`?` denotes optional input. See the following individual contracts for confirmed validation and error behavior; no new error classes, parameters or pagination contract are implied.
+
+##### 1. Create short URL
+
+**Input:** Original long URL, optional expiry and optional custom alias; owner context is associated with the created mapping.
+
+**Return:** A URLMapping object on success. The external controller can expose the short URL from this result.
+
+**Discussed validation and outcomes:**
+
+- Invalid URL, including a non-HTTPS URL under the discussed input rule → validation error.
+- Expiry in the past → validation error.
+- Taken custom alias → conflict.
+- If no custom alias is given, a generated short code is required.
+- A not-found result is not applicable to the normal create operation.
+
+We discussed the service returning either a success result or clearly distinguishable business errors. Exact error-class definitions have not been written.
+
+##### 2. Resolve short URL
+
+**Input:** Short code and click metadata (source, referrer, country).
+
+**Return:** The URLMapping object on success, enabling the controller to redirect to the long URL.
+
+**Discussed validation and outcomes:**
+
+- Short code not found → not-found outcome.
+- Expired mapping → reject resolution.
+- Soft-deleted mapping → not found (404).
+- Only a successful redirect generates a click event.
+
+Step 7 specifies validation order and non-blocking click recording; detailed reliability is deferred to step 8.
+
+##### 3. Update URL mapping
+
+**Input:** Short code, authenticated owner user ID and permitted changes (target URL or expiry).
+
+**Return:** The updated URLMapping.
+
+**Discussed validation and outcomes:**
+
+- Check that the mapping exists.
+- Check that the authenticated requester owns the mapping.
+- Reject unauthorized updates.
+- Apply the relevant URL and expiry rules to the changed values.
+
+The full update-request structure has not been specified as code.
+
+##### 4. Soft-delete URL mapping
+
+**Input:** Short code and authenticated owner user ID.
+
+**Behavior:**
+
+- Check ownership.
+- Mark the mapping deleted rather than physically deleting it.
+- Repeated delete requests are harmless: the deletion operation is idempotent.
+- A deleted link must no longer resolve.
+
+A specific success-return type for deletion was not recorded as a finalized contract.
+
+#### C. ClickEventService — internal method contracts
+
+##### 1. Create click event
+
+The operation discussed was `createClickEvent`.
+
+**Input:**
+
+- Short URL code.
+- Source.
+- Referrer.
+- Country of origin.
+
+The server supplies the event timestamp. The service creates an individual event associated with the corresponding URL mapping, only for a successful redirect. No explicit success-return type or error contract was finalized in the discussion.
+
+##### 2. Get click event history
+
+The operation discussed was `getClickEvent`.
+
+**Input:** Short URL code, authenticated user ID and pagination parameters.
+
+**Return:**
+
+- List of ClickEvent objects.
+- Total click count as a separate integer.
+
+The external history API can present the paginated view discussed earlier. The precise internal pagination method signature has not been finalized.
+
+No click-event update or delete methods are needed because the events are append-only.
+
+#### D. Short-code generation — internal method contracts
+
+```python
+class ShortCodeGenerator:
+    def create_short_code(self) -> str:
+        pass
+
+class Base62Converter:
+    def convert_to_base62(self, number: int) -> str:
+        pass
+
+class CounterRepository:
+    def get_next_id(self) -> int:
+        pass
+```
+
+Whiteboard signatures only; CounterRepository is an interface, and its concrete implementations must allocate IDs atomically. ShortCodeGenerator receives its dependencies through injection. Existing external APIs and URLMappingService method signatures remain unchanged. Python snake_case is used here for the new methods; existing whiteboard names are retained.
+
+#### Whiteboard — combined class diagram at the end of step 6
+
+```text
+Router
+  |---> URLMappingController
+  |       +---> URLMappingService
+  |               create / resolve / update / soft-delete URL mapping
+  |               |---> URLMappingRepository <<interface>>
+  |               |       <--- implements: Concrete mapping repository
+  |               +---> ShortCodeGenerator
+  |                       |  create_short_code() -> str
+  |                       |---> CounterRepository <<interface>>
+  |                       |       get_next_id() -> int
+  |                       |       <--- implements: InMemoryCounterRepository (dictionary)
+  |                       |       <--- implements: DatabaseCounterRepository (future)
+  |                       +---> Base62Converter
+  |                               convert_to_base62(number: int) -> str
+  +---> Analytics controller
+          +---> ClickEventService
+                  createClickEvent / getClickEvent
+                  +---> ClickEventRepository <<interface>>
+                          <--- implements: Concrete click repository
+
+Behavioral link (not a call sequence):
+[Successful URL resolution] -- triggers --> [Click event recording]
+The collaborating call sequence is documented in step 7.
+
+Domain objects and multiplicity:
+
++-------------------------+              +-------------------------+
+|        URLMapping       |              |        ClickEvent       |
++-------------------------+              +-------------------------+
+| id                      | 1       0..* | mapping reference       |
+| short code / alias      |--------------| source                  |
+| long URL                |              | referrer                |
+| owner user ID           |              | country                 |
+| expiry (optional)       |              | click timestamp         |
+| creation timestamp      |              +-------------------------+
+| deletion status         |
++-------------------------+
+```
+
+Short-code generation extension to the combined diagram:
+
+```text
+URLMappingService
+  |---> URLMappingRepository (interface)
+  |
+  +---> ShortCodeGenerator (helper)
+          |---> CounterRepository (interface)
+          |       ^-- InMemoryCounterRepository (dictionary)
+          |       ^-- DatabaseCounterRepository (future)
+          +---> Base62Converter (helper)
+```
+
+This is the consolidated whiteboard design as it stands. No speculative extra interfaces, patterns, implementation details or interaction sequences have been added.
+
+**Outcome:** Both service APIs have been discussed. With detailed controller and repository signatures deliberately deferred, we agreed that step 6 is complete for the current interview scope.
+
+### 7. Design object interactions — Completed (agreed interview scope)
+
+Controllers extract request data; services enforce business rules; repositories handle persistence behind interfaces.
+
+#### A. Create short URL (updated)
+
+```text
+Client -> URLMappingController -> URLMappingService
+                                      |
+                                      +--> Validate URL and expiry
+                                      |
+                                      +--> Custom alias supplied?
+                                      |      Yes: check alias via URLMappingRepository
+                                      |      No: ShortCodeGenerator.create_short_code()
+                                      |             |
+                                      |             +--> CounterRepository.get_next_id()
+                                      |             |    <- unique integer
+                                      |             +--> Base62Converter.convert_to_base62(id)
+                                      |                  <- Base62 string
+                                      |      <- generated short code
+                                      |
+                                      +--> Construct URLMapping
+                                      +--> URLMappingRepository (persist)
+                                      |
+                                      v
+                              Return URLMapping to controller
+```
+
+- Controller extracts long URL, optional expiry, optional custom alias and authenticated owner context.
+- Service validates HTTPS URL and expiry.
+- If a custom alias is supplied, use it as the short code after checking availability; a taken alias produces a conflict.
+- Otherwise call ShortCodeGenerator.create_short_code(), which obtains the next unique integer from CounterRepository and passes it to Base62Converter.convert_to_base62(). The generator returns the encoded string to the service.
+- Construct and persist URLMapping through URLMappingRepository; return the mapping to the controller.
+- Generated codes must also be unique in the shared alias/code namespace. Atomic uniqueness enforcement and retry behavior are pending step 8; an availability check alone is not sufficient.
+- Invalid inputs produce validation errors. Allocation, encoding and persistence failure handling remain pending step 8.
+
+#### B. Resolve short URL / redirect
+
+```text
+Client -> URLMappingController -> URLMappingService -> URLMappingRepository
+                                      |
+                                      | valid mapping only
+                                      +-- async --> ClickEventService
+                                                        |
+                                                        v
+                                                ClickEventRepository
+
+Controller <--- URLMapping --- Service
+     |
+     +--> HTTP redirect to long URL
+```
+
+1. Controller extracts short code and click metadata (source, referrer, country) and passes plain data, not the HTTP request, to the service.
+2. Service retrieves URLMapping through the repository interface.
+3. Missing mapping: LinkNotFound (404).
+4. Soft-deleted mapping: LinkNotFound (404).
+5. Expired mapping: ExpiredLink error (exact HTTP status not finalized).
+6. Valid mapping: asynchronously submit click recording and return the URLMapping to the controller.
+7. Controller redirects to the original long URL without waiting for click persistence.
+
+**Metadata boundary:** Pass a separate click metadata dictionary alongside the short code; a DTO or TypedDict was suggested as a clearer Python alternative. No new metadata field is needed on URLMapping or ClickEvent. The service forwards source, referrer and country to ClickEventService, which already has the required fields. The server generates the event timestamp.
+
+**Failure behavior:** A valid link must redirect even if click recording or submission fails. Handle submission errors without blocking the redirect. Retry policy, event loss and delivery reliability are deferred to step 8. Rejected resolutions do not trigger click recording.
+
+#### C. Retrieve click history
+
+```text
+Client -> AnalyticsController -> ClickEventService
+                                      |
+                                      +--> URLMappingRepository
+                                      |    (lookup including deleted mappings)
+                                      |
+                                      +--> ClickEventRepository
+                                           (count + paginated events)
+```
+
+- Controller passes short code, authenticated user ID and pagination parameters.
+- Service retrieves the mapping and checks ownership before accessing events.
+- Missing mapping or non-owner: return LinkNotFound (404), avoiding disclosure of link existence.
+- Expired and soft-deleted mappings remain eligible for historical analytics by their owner.
+- Use the URLMapping foreign key on ClickEvent (one-to-many).
+- Repository counts all matching events and retrieves a page ordered newest first; default first page contains up to 10 events.
+- Return total count separately from the paginated ClickEvent list.
+- Exact pagination signature and cross-service lookup wiring are not finalized; the diagram illustrates the required data access.
+
+#### D. Soft-delete URL mapping
+
+```text
+Client -> URLMappingController -> URLMappingService -> URLMappingRepository
+                                      |
+                                      +--> validate existence and ownership
+                                      +--> set URLMapping.is_deleted = True
+```
+
+- Controller passes short code and authenticated user ID.
+- Service looks up the mapping including previously deleted rows.
+- Missing mapping or non-owner: return 404 (ownership rule carried forward in the final review).
+- Already deleted: return success; deletion is idempotent.
+- Expired links may also be deleted.
+- For a non-deleted mapping, persist the deletion flag on URLMapping, not ClickEvent.
+- Preserve all historical click events and owner access to analytics.
+- Exact HTTP success status and return type remain unspecified.
+
+#### E. Update URL mapping
+
+The update contract remains as recorded in step 6 (ownership, permitted target URL/expiry changes and validation). A separate detailed update interaction was not walked through in this session.
+
+#### Interaction outcome matrix
+
+| Mapping state / requester | Redirect | Click history | Soft delete |
+|---|---|---|---|
+| Missing | 404 | 404 | 404 |
+| Active, owner | Redirect; async click | Count + page | Success |
+| Active, non-owner | Redirect; async click | 404 | 404 |
+| Expired, owner | ExpiredLink | Count + page | Success |
+| Soft-deleted, owner | 404 | Count + page | Success (idempotent) |
+
+**Outcome:** Step 7 is complete for the agreed walkthrough scope. Step 8 will examine concurrency, edge cases, asynchronous failure handling and reliability.
+
+### 8. Edge Cases, Trade-offs, Concurrency, and Future Enhancements — Completed
+
+#### A. Atomic short-code creation
+
+Two requests may both observe an available alias. A separate availability check followed by insertion is not sufficient. The repository must atomically claim the short code in the shared generated/custom namespace.
+
+Database implementation: enforce UNIQUE(short_code), including soft-deleted mappings while retained. Attempt an insert and translate a short-code unique-constraint violation into DuplicateShortCodeException (not unrelated integrity errors). Custom aliases return a conflict; generated codes retry with a fresh ID, with a bounded retry policy. Do not reuse consumed IDs after failures.
+
+```python
+# Illustrative database repository pseudocode
+def create(self, mapping):
+    try:
+        with db.transaction():
+            db.insert(mapping)
+    except ShortCodeUniqueConstraintViolation:
+        raise DuplicateShortCodeException()
+    return mapping
+```
+
+In-memory alternative (threads sharing one repository instance):
+
+```python
+from threading import Lock
+
+class InMemoryURLMappingRepository:
+    def __init__(self):
+        self.mappings = {}
+        self.lock = Lock()
+
+    def create(self, mapping):
+        with self.lock:
+            if mapping.short_code in self.mappings:
+                raise DuplicateShortCodeException()
+            self.mappings[mapping.short_code] = mapping
+        return mapping
+```
+
+A mutex (mutual exclusion) protects the critical section: check and insert cannot interleave with another cooperating writer. The context manager releases the lock even on exceptions. All competing mutations must use the same lock. A Python lock does not coordinate separate processes or servers.
+
+#### B. CounterRepository: atomic unique integer allocation
+
+Current interview emphasis: database-backed implementation of the existing `get_next_id() -> int` interface. ShortCodeGenerator remains independent of the storage mechanism.
+
+```python
+# DatabaseCounterRepository — illustrative pseudocode
+def get_next_id(self):
+    with db.transaction():
+        row = db.select_counter_for_update()  # SELECT ... FOR UPDATE
+        value = row.next_id
+        db.update_counter(value + 1)
+    return value  # only after successful commit
+```
+
+The row lock is held until commit or rollback. Concurrent transactions serialize the read and update. An atomic database sequence is another possible implementation.
+
+Scaling option: reserve disjoint ranges of 1,000 or 10,000 IDs by advancing the database counter by the batch size in the same locked transaction. For example, reserve [0, 10000), then [10000, 20000). Each process consumes its own range locally. A local mutex protects the next-ID read, increment and range-exhaustion/refill coordination. Static/class variables alone are not thread-safe or shared across processes. Unused IDs after crashes or failed mapping saves are acceptable gaps; never reclaim them.
+
+In-memory alternative for machine coding:
+
+```python
+from threading import Lock
+
+class InMemoryCounterRepository:
+    def __init__(self):
+        self.next_id = 0
+        self.lock = Lock()
+
+    def get_next_id(self):
+        with self.lock:
+            value = self.next_id
+            self.next_id += 1
+            return value
+```
+
+Keep the critical section small; do not hold the counter lock while encoding or persisting mappings. If using a local range refill, serialize refill with consumption; avoid inconsistent nested lock ordering. Database locks coordinate range allocation across processes; local mutexes coordinate threads sharing state. Lead with the database implementation in this LLD and mention the mutex alternative briefly.
+
+#### C. Resolution, updates and deletion
+
+- Missing or soft-deleted mappings return 404; expired mappings are rejected (exact expired HTTP status remains unspecified). Invalid URLs, aliases and expiry values are validated.
+- An in-flight redirect that already read a valid mapping may finish even if the owner concurrently updates or deletes it. Prioritize read availability and latency; accept a brief stale-read window. If caching is introduced, bound staleness through invalidation/TTL.
+- Owner authorization remains mandatory. Concurrent authorized edits use last-write-wins (last committed update); optimistic version checks are unnecessary for the agreed scope. Update only permitted fields and avoid accidentally resurrecting deleted mappings.
+- Repeated soft deletion is idempotent; historical analytics remain available to the owner. Alias reuse after expiry/deletion was not finalized; retained mappings remain subject to uniqueness.
+
+#### D. Analytics trade-offs
+
+Click events are written asynchronously to a separate analytics store; reports are eventually consistent. Successful redirects must not fail because analytics submission or persistence fails. Store individual events rather than a naive shared read-increment-write counter. If write throughput becomes a bottleneck, Celery workers and buffered batch inserts are a future optimization, not additional required classes today. Exact retry, deduplication and delivery guarantees remain unspecified; retries can duplicate events unless an idempotency mechanism is introduced.
+
+#### E. Predictable sequential codes
+
+Accepted current trade-off: sequential counter IDs plus Base62 are simple, compact and unique among generated IDs, but predictable. Range allocation does not eliminate enumeration risk. Short URLs are not access-control secrets.
+
+Future improvement: apply a vetted format-preserving encryption scheme (AES-based FF1) to the unique integer before Base62 conversion, using a fixed secret key, fixed domain and consistent tweak. The permutation is one-to-one within its domain. For example, with a six-decimal-digit domain, 000010 and 000011 might map to 583721 and 294816 respectively (illustrative, not computed ciphertexts). Then Base62-encode the transformed integers. Select a sufficiently large domain for expected capacity and security; key/domain changes require collision-aware migration. This does not eliminate random guessing or collisions with custom aliases. Retain the unique constraint. Multiplication by a secret constant preserves uniqueness but exposes an arithmetic pattern and can increase code length.
+
+**Outcome:** Step 8 complete for the agreed interview scope. The repository implementations above illustrate the concurrency contracts; the following enhancement is optional future work.
+
+#### F. Future enhancement: multiple short-code generation algorithms
+
+- Current design: retain the counter-based Base62 generator.
+- Future design: support `ShortCodeGeneratorBase62` and `ShortCodeGeneratorHash` behind a common generator interface.
+- If per-request algorithm selection becomes a requirement, accept a generation type and select the appropriate implementation. Custom aliases continue to bypass generation.
+- Preserve the shared short-code uniqueness constraint. Hash-based generation needs an explicit collision/retry policy; its inputs and exact algorithm are not finalized.
+- See step 9 for the proposed Strategy and Simple Factory design. The user subsequently elected to include this enhancement in machine coding (step 10).
+
+### 9. Apply design principles and patterns — Completed
+
+#### A. Design principles discussed
+
+- **Single Responsibility Principle (SRP):** Controllers handle HTTP concerns, services coordinate business operations, repositories handle persistence, and Base62Converter handles encoding. ShortCodeGenerator coordinates ID allocation and encoding.
+- **Separation of Concerns:** Maintain the router → controller → service → repository structure. Keep request handling, business logic, storage and utility logic separate.
+- **Dependency Inversion Principle (DIP):** Services depend on repository abstractions rather than storage-specific implementations. ShortCodeGenerator depends on CounterRepository, allowing in-memory and database implementations. Depending on an abstraction and injecting a dependency are distinct concepts.
+
+#### B. Repository Pattern — Current design
+
+Encapsulate persistence behind URLMappingRepository, ClickEventRepository and CounterRepository contracts. Business logic remains independent of storage details. Concrete repositories implement the relevant contracts, including atomic uniqueness and ID allocation where required.
+
+#### C. Future improvement — Strategy + Simple Factory
+
+**Strategy Pattern (behavioral):** Encapsulates interchangeable algorithms behind a common contract. Introduce an abstract `ShortCodeGenerator` with `create_short_code(...)`; concrete `ShortCodeGeneratorBase62` and `ShortCodeGeneratorHash` override it. The service invokes the common method rather than implementing either algorithm. The final common method signature must accommodate the inputs required by both algorithms.
+
+**Simple Factory (creational idiom):** Centralizes concrete object creation in a factory method. `ShortCodeGeneratorFactory.get_generator(generation_type)` creates or returns the corresponding generator. This is a simple factory, not necessarily the GoF Factory Method pattern.
+
+```text
+Router → URLMappingController → URLMappingService
+                                      |
+                                      +→ ShortCodeGeneratorFactory
+                                      |       |
+                                      |       +→ ShortCodeGeneratorBase62
+                                      |       +→ ShortCodeGeneratorHash
+                                      |
+                                      +→ generator.create_short_code(...)
+                                      +→ URLMappingRepository
+```
+
+Illustrative service flow (future only):
+
+```python
+generator = ShortCodeGeneratorFactory.get_generator(generation_type)
+short_code = generator.create_short_code(...)  # common contract to be finalized
+```
+
+- Controller forwards the requested generation type; service calls the factory; factory selects the concrete generator; service invokes its common method and persists the mapping.
+- The factory may create generators on demand or return reusable instances when safe. It must preserve shared counter state; it must not reset an in-memory counter for every request.
+- Reject unsupported generation types. Do not mutate a shared service's generator field per request.
+- No mandatory dependency injection, global initialization module or application-wide restructuring is needed for this approach. Constructor injection remains an optional alternative for a fixed strategy.
+- **Open/Closed Principle (future application):** New generator implementations can be introduced without changing the service's generation logic; a simple factory's selection mapping may still need updating.
+
+**Outcome:** Step 9 completed for the discussed scope. The Base62 design remains the baseline; the user subsequently elected to include Strategy and Simple Factory in machine coding (step 10).
+
+### 10. Machine coding / implementation — Pending
+
+#### A. Detailed folder structure
+
+```text
+url-shortener/
+│
+├── app/
+│   ├── __init__.py
+│   ├── main.py
+│   ├── models/
+│   │   ├── __init__.py
+│   │   ├── url_mapping.py
+│   │   └── click_event.py
+│   ├── routers/
+│   │   ├── __init__.py
+│   │   ├── url_mapping_router.py
+│   │   └── analytics_router.py
+│   ├── controllers/
+│   │   ├── __init__.py
+│   │   ├── url_mapping_controller.py
+│   │   └── analytics_controller.py
+│   ├── services/
+│   │   ├── __init__.py
+│   │   ├── url_mapping_service.py
+│   │   └── click_event_service.py
+│   ├── repositories/
+│   │   ├── __init__.py
+│   │   ├── interfaces/
+│   │   │   ├── __init__.py
+│   │   │   ├── url_mapping_repository.py
+│   │   │   ├── click_event_repository.py
+│   │   │   └── counter_repository.py
+│   │   └── in_memory/
+│   │       ├── __init__.py
+│   │       ├── url_mapping_repository.py
+│   │       ├── click_event_repository.py
+│   │       └── counter_repository.py
+│   ├── utils/
+│   │   ├── __init__.py
+│   │   ├── base62_converter.py
+│   │   └── short_code_generators/
+│   │       ├── __init__.py
+│   │       ├── short_code_generator.py
+│   │       ├── base62_generator.py
+│   │       ├── hash_generator.py
+│   │       └── generator_factory.py
+│   └── exceptions/
+│       ├── __init__.py
+│       └── exceptions.py
+├── tests/
+│   ├── __init__.py
+│   ├── test_url_mapping_service.py
+│   ├── test_click_event_service.py
+│   ├── test_repositories.py
+│   ├── test_short_code_generators.py
+│   └── test_concurrency.py
+├── requirements.txt
+├── .gitignore
+└── README.md
+```
+
+#### B. Custom exception types
+
+- `URLNotFoundException`
+- `InvalidURLException`
+- `InvalidExpiryException`
+- `ExpiredLinkException`
+- `DuplicateShortCodeException`
+- `InvalidAliasException`
+- `UnauthorizedAccessException`
+- `UnsupportedGeneratorException`
+- `ShortCodeGenerationException`
+- `RepositoryException`
+
+#### C. Python code implementation — Pending
+
+The user will independently implement the Python code and tests, including the Strategy and Simple Factory patterns discussed in step 9. The working LLD will subsequently be extended with the HLD components. No implementation code is supplied here.
+
+## Interview progress
+
+- [x] 1. Understand the problem
+- [x] 2. Requirement gathering
+- [x] 3. Identify entities and domain models
+- [x] 4. Define class responsibilities
+- [x] 5. Design relationships and interfaces
+- [x] 6. Define API and method signatures (within agreed one-hour scope)
+- [x] 7. Design object interactions (agreed walkthrough scope)
+- [x] 8. Edge Cases, Trade-offs, Concurrency, and Future Enhancements
+- [x] 9. Apply design principles and patterns
+- [ ] 10. Machine coding / implementation
+
+**Next session:** Step 10 — Machine coding / implementation.
+
+**Record convention:** This captures the recoverable actual interview decisions, including the current voice corrections. Where an exact field name, return type or route string was not established in the available discussion, the conceptual contract is recorded rather than inventing a final implementation.
