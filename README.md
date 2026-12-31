@@ -582,3 +582,28 @@ A queue and background worker can update click counts after a successful resolve
 - Storage or multiple servers → a new `LinkRepository` implementation
 - Analytics → a `ClickListener` that `URLMappingService` notifies in `resolve`
 - Updates, custom domains → `URLMapping` (new state + one method)
+
+
+## Machine Coding
+
+This folder contains a from-scratch LLD implementation of a URL shortener, built as machine-coding interview practice.
+
+```
+machine-coding/
+├── exceptions.py        # Custom exception hierarchy (URLShortenerError base)
+├── models.py             # URLMapping domain model
+├── generator.py           # ShortCodeGenerator interface + Base62 implementation
+├── repository.py          # LinkRepository interface + in-memory implementation
+├── service.py             # URLMappingService — core business logic
+├── main.py                # Demo script covering all use cases
+└── main_with_thread.py    # Concurrency test (race on custom alias creation)
+```
+
+**Design highlights:**
+- Strategy pattern for short-code generation, Repository pattern for storage
+- Per-link lock, per-repository lock, and per-generator-counter lock for thread safety
+- Strong consistency on writes (alias creation is race-proof, verified under 100 concurrent threads), eventual consistency accepted on reads
+
+Run `python3 main.py` for the demo, or `python3 main_with_thread.py` to see the concurrency test.
+
+See the [`machine-coding/`](./machine-coding) folder for the actual code.
