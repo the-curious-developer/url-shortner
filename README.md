@@ -1,7 +1,6 @@
 
 # Url Shortner
 
-
 ## HLD
 
 <img width="2271" height="1363" alt="image" src="https://github.com/user-attachments/assets/9370af5c-7beb-4f64-aa8c-aa366b726151" />
@@ -607,3 +606,32 @@ machine-coding/
 Run `python3 main.py` for the demo, or `python3 main_with_thread.py` to see the concurrency test.
 
 See the [`machine-coding/`](./machine-coding) folder for the actual code.
+
+## Run the FastAPI app
+
+From the repository root, use Python 3.11 or newer and a fresh virtual environment.
+
+```sh
+python3 -m venv .venv
+source .venv/bin/activate
+python -m pip install -r requirements.txt
+cp -n .env.example .env
+```
+
+**Local development** uses one Uvicorn process.
+
+```sh
+python -m uvicorn app.main:app --no-access-log
+```
+
+**Production** uses Gunicorn with two Uvicorn workers by default.
+
+```sh
+python -m gunicorn app.main:app -k uvicorn_worker.UvicornWorker --workers "${WEB_CONCURRENCY:-2}" --bind "${GUNICORN_BIND:-127.0.0.1:8000}"
+```
+
+Set `WEB_CONCURRENCY` and `GUNICORN_BIND` in the shell to override the production defaults.
+
+Open [API docs](http://127.0.0.1:8000/docs) or run `curl http://127.0.0.1:8000/health` in another terminal. The health endpoint returns `{"status":"ok"}` when the API is running. It checks only the API process. Set `LOG_LEVEL` in `.env` to control JSON logging.
+
+The API runs independently of the local infrastructure. With Docker running, start MySQL, Redis, and RabbitMQ using `docker compose up -d --wait`. The example credentials are for local development. Use `docker compose down` to stop the services and retain the MySQL and RabbitMQ volumes.
