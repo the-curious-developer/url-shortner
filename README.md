@@ -224,6 +224,8 @@ These were discussed and ruled out in favor of `celery-batches` (section 8.2 / 1
 * Because of this, connection **pool size should roughly match the number of threads actively able to need the database at once**: too small a pool and threads queue for a free connection; too large, and the total across all servers can exceed MySQL's connection limit.
 
 #### 12.2 Gunicorn: Workers & Threads
+*General background only. This project does not use Gunicorn: in production it runs one Uvicorn process per Kubernetes pod.*
+
 * Each container runs one **Gunicorn** process. Gunicorn's **master process** is a lightweight supervisor: it starts workers and restarts any that die, but runs none of the actual application code itself, so it rarely fails.
 * A **worker** is a full, separate copy of the Django app, running as its own OS process with its own memory and its own GIL. A **thread** runs inside a worker, sharing that worker's memory and GIL.
   * Analogy: a worker is a service counter; a thread is a person serving at that counter. One counter with one person (the default) serves one request at a time. More threads put more people at the same counter (sharing its till/memory); more workers open entirely separate counters, each with its own till.
@@ -669,13 +671,7 @@ python -m celery -A app.celery_app:celery worker --loglevel=INFO --concurrency=1
 python -m uvicorn app.main:app --reload --reload-dir app --no-access-log
 ```
 
-**Production** uses Gunicorn with two Uvicorn workers by default. The Docker image starts this way unless its command is overridden, as `compose.yaml` does for local development.
-
-```sh
-python -m gunicorn app.main:app -k uvicorn_worker.UvicornWorker --workers "${WEB_CONCURRENCY:-2}" --bind "${GUNICORN_BIND:-127.0.0.1:8000}"
-```
-
-Set `WEB_CONCURRENCY` and `GUNICORN_BIND` in the shell to override the production defaults.
+**Production** will run on Kubernetes. The Docker image starts one Uvicorn process, and you scale by adding pods. Gunicorn is not used. See the [production deployment checklist](./PRODUCTION.md).
 
 Open [API docs](http://127.0.0.1:8000/docs) or run `curl http://127.0.0.1:8000/health` in another terminal. The health endpoint returns `{"status":"ok"}` when the API is running. It checks only the API process. Set `LOG_LEVEL` in `.env` to control JSON logging.
 

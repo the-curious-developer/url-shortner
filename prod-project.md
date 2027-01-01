@@ -1,6 +1,8 @@
 # Production project: how the app works
 
-The app in `backend/app/` is the production-style version of the design above. It keeps the service, repository and code generator layers, and replaces in-memory storage with MySQL, Redis, RabbitMQ and a Celery worker.
+The app in `backend/app/` is the production-style version of the design in the [README](README.md). It keeps the service, repository and code generator layers, and replaces in-memory storage with MySQL, Redis, RabbitMQ and a Celery worker. The React website that uses it is in `frontend/`.
+
+**Deployment:** locally, everything runs with Docker Compose. Production will run on **Kubernetes**, with one Uvicorn process per API pod and no Gunicorn. The Kubernetes manifests are not written yet.
 
 ## Startup and shutdown
 
@@ -11,13 +13,21 @@ The app in `backend/app/` is the production-style version of the design above. I
 
 Redis, RabbitMQ, MySQL and the Celery worker run in their own containers.
 
+## Redirect flow
+
+1. `GET /{short_code}` looks in Redis first.
+2. On a miss, it reads MySQL, skipping deleted and expired links, and caches the result.
+3. It queues the click and returns a `302` redirect.
+
+If Redis is down or slow (over 20 ms), the app reads MySQL instead.
+
 ## Click flow
 
 1. The redirect puts the click into an in-memory `asyncio.Queue` and returns without waiting.
 2. The publisher, an asyncio task, takes clicks from that queue and sends each one to RabbitMQ as a Celery task. Sending blocks on the network, so it runs in a separate thread.
 3. The Celery worker saves clicks to MySQL in batches of 1,000, or every 10 seconds.
 
-The queue holds 1,000 clicks. New clicks are dropped when it is full, and queued clicks are lost if the process crashes.
+The queue holds 1,000 clicks. New clicks are dropped when it is full, and queued clicks are lost if the process crashes, or if they cannot be sent within 3 seconds at shutdown. A click that fails to send to RabbitMQ is logged and not retried.
 
 ## The event loop
 
@@ -98,6 +108,7 @@ Interactive docs are at http://127.0.0.1:8000/docs while the backend is running.
 4. Visit the short URL for a 302 redirect. Use the same bearer token with `PATCH` or `PUT /api/v1/url/{short_code}` to change the destination, or `DELETE /api/v1/url/{short_code}` to soft-delete the link.
 5. Get a link's click count with `GET /api/v1/url/{short_code}/clicks`, using the owner's token. New clicks can take about 10 seconds to appear. Deleted and expired links keep their count. Add `?page=1` to also get each click's time, country, device type and referrer, 10 per page and newest first. `time_zone` names the zone of the times, which is `UTC`.
 6. List your links with `GET /api/v1/url?page=1`, 10 per page and newest first. The response has `items` (each with its click count), `page`, `page_size`, `total` and `total_clicks`. Add `include_deleted=true` to include soft-deleted links.
+7. Log out with `POST /api/v1/auth/logout`. The token is not revoked, so it stays valid until it expires.
 
 The worker flushes clicks after 1,000 events or 10 seconds. A trusted gateway can supply a two-letter `X-Country-Code` header. Without it, country is empty. Redis entries expire after 3 days, or sooner when the link itself expires. A failed cache invalidation can leave a stale redirect until expiry.
 

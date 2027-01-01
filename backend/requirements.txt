@@ -4,10 +4,8 @@ celery==5.6.3
 celery-batches==0.11
 fastapi==0.136.3
 fastapi-users[sqlalchemy]==15.0.5
-gunicorn==27.0.1
 pydantic-settings==2.14.1
 redis==7.4.1
 SQLAlchemy[asyncio]==2.0.59
 user-agents==2.2.0
 uvicorn==0.48.0
-uvicorn-worker==0.4.0

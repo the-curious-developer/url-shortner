@@ -24,8 +24,6 @@ services:
 
   api:
     <<: *app
-    # Local development runs one Uvicorn process instead of the image's Gunicorn default.
-    command: ["python", "-m", "uvicorn", "app.main:app", "--host", "0.0.0.0", "--workers", "1", "--no-access-log"]
     ports:
       - "127.0.0.1:8000:8000"
     depends_on:
