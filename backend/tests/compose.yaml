@@ -1,0 +1,15 @@
+# Used by the tests on top of the main compose.yaml: a separate image and no fixed host ports.
+services:
+  migrate:
+    image: url-shortener:test
+  worker:
+    image: url-shortener:test
+  api:
+    image: url-shortener:test
+    ports: !override ["127.0.0.1::8000"]
+  mysql:
+    ports: !reset []
+  redis:
+    ports: !reset []
+  rabbitmq:
+    ports: !reset []

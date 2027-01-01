@@ -1,53 +1,62 @@
 
 # Url Shortner
 
+This README has four sections:
+
+1. [HLD](#hld)
+2. [LLD](#lld)
+3. [Machine Coding](#machine-coding)
+4. [Production Project](#production-project)
+
+---
+
 ## HLD
 
 <img width="2271" height="1363" alt="image" src="https://github.com/user-attachments/assets/9370af5c-7beb-4f64-aa8c-aa366b726151" />
 
 
-# System Design: URL Shortener
+### System Design: URL Shortener
 
-## 1. Requirements
+### 1. Requirements
 Build a service that takes a long URL and generates a compact, unique short URL. When a user visits the short URL, the service redirects them to the original destination while capturing click analytics asynchronously without slowing down the redirect.
 
 ---
 
-## 2. Database Selection: SQL vs. NoSQL
+### 2. Database Selection: SQL vs. NoSQL
 * **Choice:** Relational database (SQL — MySQL) over NoSQL.
 * **Reasoning:** The data has clear relational relationships — specifically between **URL and User** and between **URL and Analytics** data — making a relational structure a natural fit. A SQL database also gives us an atomic, row-locked transaction for ID range allocation and a unique constraint on the short code, both of which NoSQL stores make harder to guarantee.
 
 ---
 
-## 3. Back-of-the-Envelope Estimation
+### 3. Back-of-the-Envelope Estimation
 
-### Traffic
+#### Traffic
 * **Writes:** 10M new URLs/month
 * **Reads:** 100x read-to-write ratio = 1B reads/month
 * In per-second terms: ~4 writes/sec and ~400 reads/sec on average, with peaks of up to roughly 2,000 reads/sec.
 
-### Database Storage
+#### Database Storage
 * **Row Size Assumption:** 500 bytes per database row.
 * **Monthly Storage:** $10\text{M rows} \times 500\text{ bytes} = 5\text{ GB/month}$.
 * **Yearly Storage:** $5\text{ GB/month} \times 12 = 60\text{ GB/year}$.
 * **5-Year Horizon:** $60\text{ GB/year} \times 5 = 300\text{ GB}$ over 5 years.
 * **Decision:** 300 GB fits comfortably within a single database instance without needing upfront sharding.
 
-### Cache (Redis) Storage
+#### Cache (Redis) Storage
 * **Caching Strategy:** Cache-aside, storing the hottest ~20% of a year's links in Redis for faster reads, with **LRU eviction** so cold entries get pushed out automatically as new hot links come in.
 * **Cached Payload:** Only the short URL and long URL are stored in Redis (not the complete 500-byte database row), assumed at **200 bytes** per entry.
 * **Redis Sizing:** ~5 GB of Redis memory based on caching 20% of the yearly volume at 200 bytes per record.
 
 ---
 
-## 4. Functional Requirements
+### 4. Functional Requirements
 1. **Shorten URL:** Accept a long URL and return a unique short URL.
 2. **Redirect:** Redirect users visiting the short URL to the original long URL.
 3. **Click Analytics:** Track click counts and request metadata (referrer, country, device, timestamp) for each redirect.
 
 ---
 
-## 5. Non-Functional Requirements
+### 5. Non-Functional Requirements
 1. **Low Latency:** Round-trip response time must stay under **100 ms**.
 2. **Reads favor availability, writes favor consistency:** A briefly stale cached redirect after an update is acceptable — we'd rather serve the old destination for a second than return a 404. Writes, however, stay strongly consistent: the ID counter uses atomic row-locking, short codes are enforced unique, and there is one source of truth (the database).
 3. **High Throughput & Scalability:** Must support high read traffic and handle analytics writes in batches without creating bottlenecks on the database or message broker.
@@ -55,24 +64,24 @@ Build a service that takes a long URL and generates a compact, unique short URL.
 
 ---
 
-## 6. Core Entities
+### 6. Core Entities
 1. **User:** Represents the user creating and managing shortened URLs.
 2. **URL Mapping:** Represents the mapping between the generated short code (`short_url`), the original `long_url`, and ownership (`user_id`). Click counts are **not** stored here — they live entirely in the Analytics Mapping below.
 3. **Analytics Mapping:** Represents granular click event records tied to a shortened URL — click time, country, device type, and referrer. No visitor identity or raw IP is stored.
 
 ---
 
-## 7. APIs & System Interface
+### 7. APIs & System Interface
 
-### 7.1 API Endpoints
+#### 7.1 API Endpoints
 
-#### User API
+##### User API
 * `POST /api/v1/user`
   * **Purpose:** Create a new user.
   * **Input:** User registration details (email, password — password is hashed with bcrypt/argon2, never stored in plain text or encrypted-reversibly).
   * **Output:** Created user record (`user_id`).
 
-#### URL Management APIs
+##### URL Management APIs
 * `POST /api/v1/url`
   * **Purpose:** Create a new short URL.
   * **Input:** `long_url`, `user_id`
@@ -85,11 +94,11 @@ Build a service that takes a long URL and generates a compact, unique short URL.
   * **Purpose:** Soft-delete an existing short URL mapping.
   * **Output:** Deletion confirmation
 
-#### Redirection API
+##### Redirection API
 * `GET /{short_code}`
   * **Purpose:** Redirect to the original `long_url` (HTTP `302`, not `301` — so updates/deletes take effect immediately and every click can still be counted) and asynchronously log click analytics.
 
-### 7.2 Database & System Storage Interface
+#### 7.2 Database & System Storage Interface
 * **`users` table:** Stores user accounts (`id`, name, email, hashed password, timestamps).
 * **`urls` table:** Stores the mapping between `short_url` (`short_code`), `long_url`, `user_id`, and `is_deleted`. The `short_url` (`short_code`) column is **unique** and **indexed**. No click count here.
 * **`click_analytics` table:** Stores granular click event records — `id`, `short_code` (FK), click time, country, device type, referrer. Click counts for a URL are derived by counting rows in this table (or a periodic rollup), never by incrementing a counter on the `urls` row.
@@ -97,14 +106,14 @@ Build a service that takes a long URL and generates a compact, unique short URL.
 
 ---
 
-## 8. Data Flow
+### 8. Data Flow
 
-### 8.1 Write Flow (URL Creation)
+#### 8.1 Write Flow (URL Creation)
 1. Client sends a `long_url` to `POST /api/v1/url`.
 2. Application server allocates IDs from its in-memory range of 1,000 numbers (fetched from the range-tracking database row inside an atomic transaction that increments the range by 1,000 when a new block is needed), converts the ID into a **Base62** string (`short_url` / `short_code`), and saves the mapping in the database.
 3. Redis is **not** updated during the write flow; the service returns the `short_url` directly to the client.
 
-### 8.2 Read & Analytics Flow (Redirection)
+#### 8.2 Read & Analytics Flow (Redirection)
 1. Client requests `GET /{short_code}`.
 2. Service checks Redis first.
    * If found in Redis, it proceeds directly with the cached `long_url`.
@@ -118,7 +127,7 @@ Build a service that takes a long URL and generates a compact, unique short URL.
    * **Operational note:** the worker's `prefetch` setting must be configured high enough (or disabled) that it can actually pull in a full batch, or the buffer never fills.
    * See [11.8](#118-click-analytics-write-bottleneck--batching-implemented) for the fuller rationale and the alternatives that were considered but not used.
 
-### 8.3 Update & Delete Flow
+#### 8.3 Update & Delete Flow
 1. Client sends `PATCH`/`PUT` or `DELETE` to `/api/v1/url/{short_code}`.
 2. Service authenticates the request and checks that the requesting user owns the link.
 3. **Database is updated first** (the new `long_url`, or the `is_deleted` flag is set).
@@ -128,39 +137,39 @@ Build a service that takes a long URL and generates a compact, unique short URL.
 
 ---
 
-## 9. High-Level Design (HLD) & Core Mechanics
+### 9. High-Level Design (HLD) & Core Mechanics
 
-### 9.1 Range-Based ID Allocation & Decimal-to-Base62 Logic
+#### 9.1 Range-Based ID Allocation & Decimal-to-Base62 Logic
 * **Range Calculation from Database Row:** A dedicated database table holds a single row tracking the range state (current active range / next active range / final range). Whenever an active server needs a new batch, it runs an atomic transaction on that row, reads the range, increments it by **1,000**, and stores that block of 1,000 in its own server memory. While running, each active server serves the next 1,000 requests from local memory without repeatedly checking range availability.
 * **Decimal-to-Base62 Encoding:** Each allocated base-10 integer ID is converted into Base62 (`[0-9, a-z, A-Z]`). Because decimal-to-Base62 conversion is a 1-to-1 mapping, every unique decimal ID produces a unique short code without collision checks.
 * **Contention under high concurrency (see also [11.3](#113-id-counter-row-hot-spot)):** if many servers requested a new block at the exact same moment, they'd serialize briefly on this row's lock (a few milliseconds each), not collide. Because each server only touches the row once per 1,000-ID block, contention is rare in practice; if it ever shows up, the fix is simply a larger block size (e.g. 10,000+), so servers ask for a new range less often.
 
-### 9.2 Caching Layer (Redis)
+#### 9.2 Caching Layer (Redis)
 * Redis (~5 GB provisioned, LRU eviction) sits in front of the database to absorb the 100x read load, storing only the `short_url -> long_url` mapping (~200 bytes per entry) for the top 20% of yearly traffic so redirects stay well under 100 ms.
 * Redis is **not** updated on writes; on a read cache miss, if the request exists in the database, Redis is updated first before returning to the user.
 * On update or delete, the database is written first, then the Redis key is explicitly deleted (see section 8.3) — Redis entries are never updated in place.
 * Redis itself is a single point of failure in the current build; the ideal fix (Sentinel, not implemented in code) is covered in [11.4](#114-redis-single-point-of-failure-ideal-design--not-implemented-in-code).
 
-### 9.3 Database Setup (Current Build)
+#### 9.3 Database Setup (Current Build)
 * The current build runs against a **single MySQL instance** (one writer, no replicas). The ideal, more resilient setup — one write instance plus two read replicas — is a documented-only deep-dive item, not implemented in code; see [11.5](#115-mysql-single-point-of-failure-ideal-design--not-implemented-in-code).
 
 ---
 
-## 10. Known Limitations
+### 10. Known Limitations
 * **Guessable short codes:** Because codes come from a monotonically increasing counter, they are sequential and therefore guessable — someone could iterate through `/1`, `/2`, `/3`, etc. and enumerate every link, including ones a user intended to keep private (e.g. an unlisted document link). This is an accepted, deliberate trade-off for the current version, not an oversight. Two straightforward fixes exist if this becomes a requirement later:
   1. **Scramble the ID** before Base62 encoding (multiply by a secret constant coprime with 62⁷, take the result mod 62⁷) so codes look random but remain guaranteed collision-free.
   2. **Switch to random codes:** generate 7 random Base62 characters, rely on a unique DB constraint, and retry on the rare collision.
 
 ---
 
-## 11. Deep Dives & Scaling Bottlenecks
+### 11. Deep Dives & Scaling Bottlenecks
 
-### 11.1 Cache Stampede / Thundering Herd on Viral URLs
+#### 11.1 Cache Stampede / Thundering Herd on Viral URLs
 * **The problem:** if a popular cache entry expires, or Redis itself goes down, a large number of requests can miss the cache for the same key at the same instant, and all of them fall through to MySQL together — potentially overwhelming it.
 * **Solution (documented only, not implemented):** a **per-key lock**. On a cache miss, the app tries to take a short-expiry lock key in Redis using `SET ... NX` (set-if-not-exists), so only one request can win it. The winner reads from MySQL, fills the cache, and releases the lock; every other request waits a few milliseconds and then reads the now-filled cache — so MySQL sees one query instead of many. Two refinements help further: adding small random jitter to cache TTLs so many keys don't expire in lockstep, and proactively refreshing the hottest keys just before they expire.
 * **Why this is mild at current scale:** concurrent cache misses for one key are capped by the number of threads able to process requests at once (e.g. roughly 30 concurrent misses across 3 containers × 10 threads, not millions), and the database's connection pool is small, so any excess requests queue for a free connection rather than crashing the database.
 
-### 11.2 Database Connection Pool Exhaustion & Row Contention
+#### 11.2 Database Connection Pool Exhaustion & Row Contention
 * **The problem:** MySQL has a hard cap on total connections (`max_connections`, default 151). Each app server (and each Celery worker) keeps its own small pool of connections, reused across requests. As more servers, worker processes, and threads are added, the total connection count — `servers × worker processes × pool size` — can approach or exceed MySQL's limit, causing new connections to be refused or requests to queue.
 * **Fix:**
   * Keep each app server's pool deliberately small (roughly 10–15 connections), leaving headroom so more servers can be added later without hitting the limit.
@@ -169,52 +178,54 @@ Build a service that takes a long URL and generates a compact, unique short URL.
   * Row-by-row writes (e.g. per-click inserts) are also replaced with atomic bulk updates wherever possible — see the click-analytics batching in [8.2](#82-read--analytics-flow-redirection) and [11.8](#118-click-analytics-write-bottleneck--batching-implemented).
 * Keep the throughput numbers from the estimation section (~4 writes/sec, ~400 reads/sec average, ~2,000 reads/sec peak) in mind when sizing pools — MySQL buffer-pool memory sizing itself is out of scope for this document.
 
-### 11.3 ID-Counter Row Hot Spot
+#### 11.3 ID-Counter Row Hot Spot
 * **The problem:** every server leases a new block of IDs by updating the same single range-tracking row (see [9.1](#91-range-based-id-allocation-and-decimal-to-base62-logic)), which is row-locked during the update. Under heavy concurrency, could many servers requesting a block at once become a bottleneck?
 * **Why it's not, in practice:** two parallel requests to update that row simply serialize — whichever transaction gets there first holds the lock for a few milliseconds, and the other waits briefly before getting its own (now-updated) range. Since each server only touches this row once per block of 1,000+ IDs, not once per request, lock contention stays rare even with many servers.
 * **If it ever becomes a problem:** increase the block size (e.g. from 1,000 to 10,000 or more), so servers request a new range far less often.
 
-### 11.4 Redis Single Point of Failure (ideal design — not implemented in code)
+#### 11.4 Redis Single Point of Failure (ideal design — not implemented in code)
 * **The problem:** the current build runs a single Redis instance. If it goes down, every read falls through to MySQL at once (see the cache stampede scenario in [11.1](#111-cache-stampede--thundering-herd-on-viral-urls)).
 * **Ideal fix:** **Redis Sentinel** — a primary instance plus a replica, with separate Sentinel processes that monitor both and automatically promote the replica to primary on failure.
 * **Why not Redis Cluster:** Cluster shards data across multiple nodes (each with its own replica), which solves both scale and failover — but is unnecessary here, since the full cached dataset (~5 GB) comfortably fits on a single node. Sentinel alone covers the failover need without the added complexity of sharding.
 
-### 11.5 MySQL Single Point of Failure (ideal design — not implemented in code)
+#### 11.5 MySQL Single Point of Failure (ideal design — not implemented in code)
 * **The problem:** the current build runs against a single MySQL instance with no replicas (see [9.3](#93-database-setup-current-build)).
 * **Ideal fix:** one **write instance** plus **two read replicas**. Reads (99% of traffic) are spread across the two replicas, leaving the writer to handle only writes; a replica can be promoted to writer if the original writer fails.
 * **Replica lag is an accepted trade-off:** replicas can lag slightly behind the writer, meaning a read from a replica could occasionally be a moment stale — this is consistent with the already-stated NFR that reads favor availability over strict consistency (see [5.2](#5-non-functional-requirements)).
 
-### 11.6 RabbitMQ Going Down (ideal design — not implemented in code)
+#### 11.6 RabbitMQ Going Down (ideal design — not implemented in code)
 * **The problem:** click events flow through a single RabbitMQ broker. If it goes down, every Celery worker loses access to the queue at the same time — running more Celery workers adds processing capacity but doesn't help if the broker itself is unavailable, since they all read from the same broker.
 * **Ideal fix:** a **RabbitMQ cluster** (e.g. three nodes) using **quorum queues**, which replicate each message across the cluster's nodes. If one node goes down, another node already has the messages and takes over — Celery simply connects to the cluster rather than a single node. This mirrors the same spirit as Redis Sentinel, applied to the message broker instead of the cache.
 * **App-level behavior either way:** the redirect must never fail just because publishing the click event failed (see [8.2](#82-read--analytics-flow-redirection), step 3) — a RabbitMQ outage degrades analytics, not the user-facing redirect.
 
-### 11.7 Abuse & Rate Limiting
+#### 11.7 Abuse & Rate Limiting
 * **Per-IP rate limiting:** enforced at the load balancer or API gateway, so abusive traffic is rejected before it ever reaches the app servers.
 * **Per-user rate limiting on link creation:** added on top of the per-IP limit, since many legitimate users can share one IP (e.g. an office network) and IPs can also rotate, making a pure IP-based limit easy to both over- and under-trigger.
 * **Asymmetric limits:** link *creation* gets a noticeably stricter limit than redirect/lookup traffic, since creation is the more expensive and more abusable operation.
 
-### 11.8 Click Analytics Write Bottleneck & Batching (Implemented)
+#### 11.8 Click Analytics Write Bottleneck & Batching (Implemented)
 * **The problem:** writing click data directly to the database on every single redirect — or dispatching one individual Celery task per click — creates a severe write bottleneck at high scale: RabbitMQ gets flooded with millions of individual messages, and Celery workers end up performing one database write per click.
 * **Implemented solution:** as described in [8.2](#82-read--analytics-flow-redirection), Celery workers use the `celery-batches` package to accumulate clicks in memory and perform a single bulk insert per batch (flushed by count or by time, whichever comes first), writing to MySQL before acknowledging the batch back to RabbitMQ. This was chosen over firing one Celery task per click, since one-row-at-a-time database writes are not considered production-grade at scale.
 
-### 11.9 Alternative Batching Approaches Considered (Not Used)
+#### 11.9 Alternative Batching Approaches Considered (Not Used)
 These were discussed and ruled out in favor of `celery-batches` (section 8.2 / 11.8), but are worth knowing for a design discussion:
 * **Redis List Buffer + Celery Beat:** push each click event onto a single Redis List; a Celery Beat–scheduled task runs every few minutes, pops all accumulated events, aggregates them in memory, and performs one bulk DB write. Avoids flooding RabbitMQ with individual tasks, but requires managing an extra buffer and schedule outside of Celery's own task-delivery guarantees.
 * **RabbitMQ + Celery Canvas `group`:** bundle multiple task signatures into a Canvas `group` that runs concurrently, with a single callback task fired once the whole group completes, which performs one bulk `UPSERT`. Workers still process individual tasks; only the final aggregation step is batched.
 
 ---
 
-## 12. Additional Info — Request-Handling Internals (Learning Reference)
+### 12. Additional Info — Request-Handling Internals (Learning Reference)
 
 *This section sits outside the core project design. It documents the underlying request-handling concepts (Python's GIL, Gunicorn, Docker/container sizing) that came up while reasoning through the connection-pooling and scaling deep dives above, kept here as a reference.*
 
-### 12.1 Python's GIL & Threads
+#### 12.1 Python's GIL & Threads
 * Python's **Global Interpreter Lock (GIL)** allows only **one thread per process** to execute Python code at any given instant.
 * A thread that's waiting on I/O (e.g. a database query, a network call) **releases the GIL** while it waits, letting another thread take over and run. So a single process can have several threads each mid-query against the database at once, even though only one is actively running Python code at any instant — each such thread holds its own database connection while it waits.
 * Because of this, connection **pool size should roughly match the number of threads actively able to need the database at once**: too small a pool and threads queue for a free connection; too large, and the total across all servers can exceed MySQL's connection limit.
 
-### 12.2 Gunicorn: Workers & Threads
+#### 12.2 Gunicorn: Workers & Threads
+*General background only. This project does not use Gunicorn: in production it runs one Uvicorn process per Kubernetes pod.*
+
 * Each container runs one **Gunicorn** process. Gunicorn's **master process** is a lightweight supervisor: it starts workers and restarts any that die, but runs none of the actual application code itself, so it rarely fails.
 * A **worker** is a full, separate copy of the Django app, running as its own OS process with its own memory and its own GIL. A **thread** runs inside a worker, sharing that worker's memory and GIL.
   * Analogy: a worker is a service counter; a thread is a person serving at that counter. One counter with one person (the default) serves one request at a time. More threads put more people at the same counter (sharing its till/memory); more workers open entirely separate counters, each with its own till.
@@ -224,25 +235,28 @@ These were discussed and ruled out in favor of `celery-batches` (section 8.2 / 1
 * **A crashed worker does not take down the container:** Gunicorn's master process detects the crash and starts a replacement worker; other workers in the same container keep serving requests throughout.
 * **Sizing rule of thumb:** workers ≈ `(2 × CPU cores) + 1`, each costing roughly 100–300 MB of memory; threads per worker ≈ 2–4 (up to 8) for an I/O-bound app like this one, capped by the database connection-pool limit.
 
-### 12.3 Why This App Is I/O-Bound (and What That Means for Sizing)
+#### 12.3 Why This App Is I/O-Bound (and What That Means for Sizing)
 * **CPU-heavy work** (image/video processing, ML inference, encryption, heavy data crunching) keeps a core continuously busy computing.
 * **I/O-bound work** spends most of its time waiting on something external — a database query, a cache lookup, a network call.
 * This URL shortener is almost entirely **I/O-bound**: each request does a quick Redis/MySQL lookup and returns a small redirect, with negligible actual computation. That's why it's fine, and even preferable, to run **more workers/threads than CPU cores** — most of them are waiting, not computing, at any given instant.
 
-### 12.4 Docker/Container CPU & Memory Sizing
+#### 12.4 Docker/Container CPU & Memory Sizing
 * Without explicit limits, all containers on a machine share its full CPU and memory pool, and the OS schedules time to whichever container needs it at that moment.
 * **Production best practice is to set per-container CPU and memory limits** (e.g. via Kubernetes or ECS resource requests/limits), so one misbehaving container can't starve the others, and overall capacity stays predictable.
 * CPU can be allocated in whole or fractional cores (e.g. `2.5` cores); it governs computing throughput. Memory is a separate limit governing how much data a container can hold in memory at once.
 * A core does **not** need to be dedicated to a single worker — many workers/containers can share a core, with the OS switching between them rapidly; what matters is how busy (CPU-bound vs. I/O-bound) that work actually is.
 
-### 12.5 Container Topology: More Small Containers vs. Fewer Larger Ones
+#### 12.5 Container Topology: More Small Containers vs. Fewer Larger Ones
 For a fixed amount of total CPU/memory (e.g. 8 cores), running many small containers (e.g. six, one worker each) versus fewer larger ones (e.g. three, two workers each) are both valid; the trade-offs are minor at this project's scale:
 * **More, smaller containers:** simpler per-container logs/debugging (each container's logs come from just one worker); smaller blast radius if one container is lost; slightly more fixed overhead per container (Gunicorn master, Python runtime, base image — typically tens of MB, not hundreds).
 * **Fewer, larger containers:** can share preloaded application memory across workers in the same container (Gunicorn's preload option), so memory overhead is somewhat lower; a second worker in the same container can keep serving other requests while the first is stuck on a slow one (the slow request itself isn't made faster — just isolated from blocking everything else behind it).
 * At this project's traffic levels, the choice doesn't materially matter — six single-worker containers is a perfectly reasonable, simple default.
 
+---
 
-# URL Shortener — 40-Minute LLD Discussion
+## LLD
+
+### URL Shortener — 40-Minute LLD Discussion
 
 Only what fits in the round. Everything else is an answer to a follow-up question (section 6). Sections 1 to 3 and 5 are walked through so far; 4 and 6 are still to do.
 
@@ -255,7 +269,7 @@ Only what fits in the round. Everything else is an answer to a follow-up questio
 | 30–33 | 5. Concurrency |
 | 33–40 | 6. Patterns, SOLID, extensions |
 
-## 1. Requirements (0–5 min)
+### 1. Requirements (0–5 min)
 
 **Questions to ask the interviewer:**
 
@@ -296,7 +310,7 @@ Only what fits in the round. Everything else is an answer to a follow-up questio
 
 In this step you only state the decisions. The how comes in class design and pseudo-code.
 
-## 2. Entities and relationships (5–8 min)
+### 2. Entities and relationships (5–8 min)
 
 **How to find them:** read the requirements and pull out the nouns: link, code, owner, expiry, click count. Then filter. If a thing has changing state or enforces rules, it becomes a class. If it is just information about something else, it is a field. Owner, expiry and click count are fields on the link.
 
@@ -370,7 +384,7 @@ The service does not come from the nouns. It comes from asking who runs the work
 - Workflow rules ("is this alias allowed?", "is this code taken?") → `URLMappingService`, with the repository's atomic `addIfAbsent`
 - Rules about one link's state ("is it active?", "is this the owner?") → `URLMapping`
 
-## 3. Class design (8–20 min)
+### 3. Class design (8–20 min)
 
 ```
 class URLMappingService:
@@ -436,7 +450,7 @@ The service raises them: the first four in `create`, `LinkNotFound` in `resolve`
 
 **Created at startup:** `main` (or the test) builds the generator and the repository once and passes them into the service constructor. Every request shares those same objects, so there is one counter. That is why the increment needs a lock. It is not a Singleton, it is just built once.
 
-## 4. Pseudo-code and trace (20–30 min)
+### 4. Pseudo-code and trace (20–30 min)
 
 Written method by method. `create` and `resolve` sit in the service. `delete` sits in the URL mapping (`URLMapping`).
 
@@ -522,7 +536,7 @@ resolve("1000000")     -> not active -> LinkNotFound
 
 **Status:** all six sections are written. Steps 1 to 3 were walked through fully, and step 5 (concurrency) was walked through in detail, including the final lock design and the async click extension. Steps 4 and 6 still need a walkthrough.
 
-## 5. Concurrency (30–33 min)
+### 5. Concurrency (30–33 min)
 
 | Shared state | Problem | Fix |
 |---|---|---|
@@ -532,7 +546,7 @@ resolve("1000000")     -> not active -> LinkNotFound
 
 **Line to say:** "Every check-then-act on shared state is a single atomic operation. Locks stay small and nothing holds two locks at once, so there's no deadlock."
 
-## Locks — three independent lock types
+### Locks — three independent lock types
 
 - `CounterShortCodeGenerator.next()` — lock around read and increment.
 - `InMemoryLinkRepo.addIfAbsent()` — lock around check and insert. Use the same repository lock for `get` if the map does not support concurrent reads.
@@ -540,19 +554,19 @@ resolve("1000000")     -> not active -> LinkNotFound
 
 Different mappings can be resolved concurrently. No repository lock is held while acquiring a mapping lock.
 
-## Making click counting async (future extension)
+### Making click counting async (future extension)
 
 A queue and background worker can update click counts after a successful resolve. The resolve and delete ordering still needs the mapping lock. Counts become eventually consistent; synchronous counting remains the current design.
 
-## 6. Patterns, SOLID, extensions (33–40 min)
+### 6. Patterns, SOLID, extensions (33–40 min)
 
-### Patterns
+#### Patterns
 
 - **Used: Strategy** (`ShortCodeGenerator`). Swap counter → random → hash without touching `URLMappingService`.
 - **Used: Repository** (`LinkRepository`). Swap in-memory → database through the interface; persistence of mutations must be handled.
 - **Not used: Factory, Singleton, Observer.** Nothing needs them at this scope. (Say it; it's a seniority signal.)
 
-### SOLID, one line each
+#### SOLID, one line each
 
 - **S:** `URLMappingService` coordinates, `URLMapping` owns its state, `ShortCodeGenerator` makes codes, `LinkRepository` stores them.
 - **O:** new code algorithms or storage implementations are new classes; the service depends on interfaces.
@@ -560,7 +574,7 @@ A queue and background worker can update click counts after a successful resolve
 - **I:** `ShortCodeGenerator` has one method, `LinkRepository` has two.
 - **D:** `URLMappingService` depends on the `ShortCodeGenerator` and `LinkRepository` interfaces, injected through the constructor.
 
-### "What if" answers
+#### "What if" answers
 
 | Interviewer asks | Answer |
 |---|---|
@@ -582,6 +596,7 @@ A queue and background worker can update click counts after a successful resolve
 - Analytics → a `ClickListener` that `URLMappingService` notifies in `resolve`
 - Updates, custom domains → `URLMapping` (new state + one method)
 
+---
 
 ## Machine Coding
 
@@ -607,31 +622,80 @@ Run `python3 main.py` for the demo, or `python3 main_with_thread.py` to see the 
 
 See the [`machine-coding/`](./machine-coding) folder for the actual code.
 
-## Run the FastAPI app
+---
 
-From the repository root, use Python 3.11 or newer and a fresh virtual environment.
+## Production Project
+
+The [`backend/`](./backend) folder holds the production-style version of this design, built with FastAPI, MySQL, Redis, RabbitMQ and Celery. The [`frontend/`](./frontend) folder holds the React website that uses it.
+
+See [prod-project.md](./prod-project.md) for how it works: startup and shutdown, the click flow, the event loop, APIs, design decisions, knowledge points and the to-do list.
+
+### Run the FastAPI app
+
+**Docker** — start Docker Desktop, then run this from the repository root.
+
+```sh
+./start.sh
+```
+
+The script creates `.env` from the example if needed, generates a missing JWT secret, builds the image, starts MySQL, Redis and RabbitMQ, applies migrations, and starts Uvicorn and the click worker. Open [API docs](http://127.0.0.1:8000/docs) when the command finishes. Run `docker compose logs -f api worker` to follow logs or `docker compose down` to stop the stack. MySQL and RabbitMQ data persist across restarts.
+
+**Run Python on the host** — use Python 3.11 or newer and a fresh virtual environment. When connecting to the local Compose MySQL instance, set `export MYSQL_ALLOW_PUBLIC_KEY_RETRIEVAL=true` in each terminal that runs the API, worker, or migration. This allows the driver to fetch the MySQL public key during authentication. Use verified TLS or a pinned key for remote databases.
 
 ```sh
 python3 -m venv .venv
 source .venv/bin/activate
-python -m pip install -r requirements.txt
+python -m pip install -r backend/requirements.txt
 cp -n .env.example .env
 ```
 
-**Local development** uses one Uvicorn process.
+Set `JWT_SECRET` in `.env` once. Generate a value with `python -c 'import secrets; print(secrets.token_urlsafe(48))'`. Keep the same secret across API workers so they can verify each other's tokens.
+
+With Docker running, start the local services and migrate the database.
 
 ```sh
-python -m uvicorn app.main:app --no-access-log
+docker compose up -d --wait mysql redis rabbitmq
+cd backend
+python -m alembic upgrade head
 ```
 
-**Production** uses Gunicorn with two Uvicorn workers by default.
+Run the remaining commands from the `backend/` folder. Start the click worker in a second terminal with the virtual environment active.
 
 ```sh
-python -m gunicorn app.main:app -k uvicorn_worker.UvicornWorker --workers "${WEB_CONCURRENCY:-2}" --bind "${GUNICORN_BIND:-127.0.0.1:8000}"
+python -m celery -A app.celery_app:celery worker --loglevel=INFO --concurrency=1
 ```
 
-Set `WEB_CONCURRENCY` and `GUNICORN_BIND` in the shell to override the production defaults.
+**Local development** uses one Uvicorn process that reloads when files in `backend/app/` change.
+
+```sh
+python -m uvicorn app.main:app --reload --reload-dir app --no-access-log
+```
+
+**Production** will run on Kubernetes. The Docker image starts one Uvicorn process, and you scale by adding pods. Gunicorn is not used. See the [production deployment checklist](./PRODUCTION.md).
 
 Open [API docs](http://127.0.0.1:8000/docs) or run `curl http://127.0.0.1:8000/health` in another terminal. The health endpoint returns `{"status":"ok"}` when the API is running. It checks only the API process. Set `LOG_LEVEL` in `.env` to control JSON logging.
 
-The API runs independently of the local infrastructure. With Docker running, start MySQL, Redis, and RabbitMQ using `docker compose up -d --wait`. The example credentials are for local development. Use `docker compose down` to stop the services and retain the MySQL and RabbitMQ volumes.
+The example credentials are for local development.
+
+#### Run the frontend
+
+Start the backend first, then run these commands from the repository root. They need Node.js 22.12 or newer.
+
+```sh
+cd frontend
+npm install
+npm run dev
+```
+
+Open [http://localhost:5173](http://localhost:5173). The Vite development server passes `/api` requests to the backend at `http://127.0.0.1:8000`. Set `API_URL` in the shell to use a different address.
+
+#### Run the tests
+
+With Docker running and the virtual environment active, run these commands from the `backend/` folder.
+
+```sh
+python -m pip install -r requirements-dev.txt
+python -m pytest
+```
+
+The tests start a temporary copy of the whole app with its own database, then remove it. They do not touch the running stack or its data.
