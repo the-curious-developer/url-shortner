@@ -12,11 +12,12 @@ from app.exceptions import (
     URLNotFoundError,
 )
 from app.generator import ShortCodeGenerator
-from app.models import URLMapping
+from app.models import ClickAnalytics, URLMapping
 from app.repository import LinkRepository
 
 CACHE_TTL_MS = 3 * 24 * 60 * 60 * 1000  # 3 days
 MAX_URL_LENGTH = 2048
+PAGE_SIZE = 10
 # Names used by routes, or kept free for them.
 RESERVED_ALIASES = {"api", "admin", "health", "login", "docs", "redoc"}
 
@@ -122,6 +123,21 @@ class URLMappingService:
         if not await self.repository.delete(short_code, owner_id):
             raise URLNotFoundError
         await self.cache.invalidate(short_code)
+
+    async def list_links(
+        self, owner_id: int, page: int, include_deleted: bool
+    ) -> tuple[list[tuple[URLMapping, int]], int, int]:
+        return await self.repository.list_links(
+            owner_id, include_deleted, PAGE_SIZE, (page - 1) * PAGE_SIZE
+        )
+
+    async def list_clicks(
+        self, short_code: str, owner_id: int, page: int
+    ) -> tuple[int, list[ClickAnalytics]]:
+        # Counting first also checks that the link belongs to the owner.
+        total = await self.get_click_count(short_code, owner_id)
+        clicks = await self.repository.list_clicks(short_code, PAGE_SIZE, (page - 1) * PAGE_SIZE)
+        return total, clicks
 
     async def get_click_count(self, short_code: str, owner_id: int) -> int:
         # Deleted and expired links keep their count for the owner.

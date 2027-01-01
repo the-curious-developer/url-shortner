@@ -609,7 +609,7 @@ See the [`machine-coding/`](./machine-coding) folder for the actual code.
 
 ## Production Project
 
-The [`app/`](./app) folder holds the production-style version of this design, built with FastAPI, MySQL, Redis, RabbitMQ and Celery.
+The [`backend/`](./backend) folder holds the production-style version of this design, built with FastAPI, MySQL, Redis, RabbitMQ and Celery. The [`frontend/`](./frontend) folder holds the React website that uses it.
 
 See [prod-project.md](./prod-project.md) for how it works: startup and shutdown, the click flow, and the event loop.
 
@@ -642,7 +642,7 @@ The script creates `.env` from the example if needed, generates a missing JWT se
 ```sh
 python3 -m venv .venv
 source .venv/bin/activate
-python -m pip install -r requirements.txt
+python -m pip install -r backend/requirements.txt
 cp -n .env.example .env
 ```
 
@@ -652,16 +652,17 @@ With Docker running, start the local services and migrate the database.
 
 ```sh
 docker compose up -d --wait mysql redis rabbitmq
+cd backend
 python -m alembic upgrade head
 ```
 
-Start the click worker in a second terminal with the virtual environment active.
+Run the remaining commands from the `backend/` folder. Start the click worker in a second terminal with the virtual environment active.
 
 ```sh
 python -m celery -A app.celery_app:celery worker --loglevel=INFO --concurrency=1
 ```
 
-**Local development** uses one Uvicorn process that reloads when files in `app/` change.
+**Local development** uses one Uvicorn process that reloads when files in `backend/app/` change.
 
 ```sh
 python -m uvicorn app.main:app --reload --reload-dir app --no-access-log
@@ -679,9 +680,21 @@ Open [API docs](http://127.0.0.1:8000/docs) or run `curl http://127.0.0.1:8000/h
 
 The example credentials are for local development.
 
+### Run the frontend
+
+Start the backend first, then run these commands from the repository root. They need Node.js 22.12 or newer.
+
+```sh
+cd frontend
+npm install
+npm run dev
+```
+
+Open [http://localhost:5173](http://localhost:5173). The Vite development server passes `/api` requests to the backend at `http://127.0.0.1:8000`. Set `API_URL` in the shell to use a different address.
+
 ### Run the tests
 
-With Docker running and the virtual environment active, run these commands from the repository root.
+With Docker running and the virtual environment active, run these commands from the `backend/` folder.
 
 ```sh
 python -m pip install -r requirements-dev.txt
@@ -696,7 +709,8 @@ The tests start a temporary copy of the whole app with its own database, then re
 2. Log in with `POST /api/v1/auth/login` using form fields `username` (your email) and `password`. The access token lasts one hour.
 3. Send `Authorization: Bearer <access_token>` with `POST /api/v1/url` and a JSON body such as `{"long_url":"https://example.com"}`. The long URL must use `https`, have a hostname and be at most 2048 characters. The response contains `short_url`. You can also send `alias`, a name of your own for the link, and `expires_at`, a future time with a timezone such as `2030-01-31T18:00:00Z`. An alias is 4–30 letters, digits, `-` or `_`. One with 7 or more characters needs a `-` or `_`, and reserved names such as `docs` are rejected.
 4. Visit the short URL for a 302 redirect. Use the same bearer token with `PATCH` or `PUT /api/v1/url/{short_code}` to change the destination, or `DELETE /api/v1/url/{short_code}` to soft-delete the link.
-5. Get a link's click count with `GET /api/v1/url/{short_code}/clicks`, using the owner's token. New clicks can take about 10 seconds to appear. Deleted and expired links keep their count.
+5. Get a link's click count with `GET /api/v1/url/{short_code}/clicks`, using the owner's token. New clicks can take about 10 seconds to appear. Deleted and expired links keep their count. Add `?page=1` to also get each click's time, country, device type and referrer, 10 per page and newest first. `time_zone` names the zone of the times, which is `UTC`.
+6. List your links with `GET /api/v1/url?page=1`, 10 per page and newest first. The response has `items` (each with its click count), `page`, `page_size`, `total` and `total_clicks`. Add `include_deleted=true` to include soft-deleted links.
 
 The worker flushes clicks after 1,000 events or 10 seconds. A trusted gateway can supply a two-letter `X-Country-Code` header. Without it, country is empty. Redis entries expire after 3 days, or sooner when the link itself expires. A failed cache invalidation can leave a stale redirect until expiry.
 

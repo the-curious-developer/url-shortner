@@ -1,10 +1,10 @@
 # Production project: how the app works
 
-The app in `app/` is the production-style version of the design above. It keeps the service, repository and code generator layers, and replaces in-memory storage with MySQL, Redis, RabbitMQ and a Celery worker.
+The app in `backend/app/` is the production-style version of the design above. It keeps the service, repository and code generator layers, and replaces in-memory storage with MySQL, Redis, RabbitMQ and a Celery worker.
 
 ## Startup and shutdown
 
-[`app/main.py`](app/main.py) creates the FastAPI app and attaches the routes, error handlers and request logging. Its `lifespan` function runs around the life of each worker process.
+[`app/main.py`](backend/app/main.py) creates the FastAPI app and attaches the routes, error handlers and request logging. Its `lifespan` function runs around the life of each worker process.
 
 - **At startup** it sets up logging, the Redis client, the code generator and the click publisher task.
 - **At shutdown** it waits briefly for queued clicks, stops the publisher and closes the Redis and database connections.
@@ -48,7 +48,7 @@ The loop hands a job to a worker thread and carries on with other tasks. When th
 
 ## Click publisher
 
-`ClickPublisher` in [`app/analytics.py`](app/analytics.py) connects the redirect to Celery.
+`ClickPublisher` in [`app/analytics.py`](backend/app/analytics.py) connects the redirect to Celery.
 
 - `publish()` adds a click to an in-memory queue of up to 1,000 without waiting. It drops the click if the queue is full.
 - `run()` loops for as long as the app runs. It waits for a click, then sends it to RabbitMQ with `await asyncio.to_thread(record_clicks.delay, event)`.
@@ -59,7 +59,7 @@ The publisher is one shared object. `run()` is started once per process with `as
 
 ## Click worker
 
-This code in [`app/celery_app.py`](app/celery_app.py) runs in the Celery worker, on the reading side of the queue. The API only sends the tasks, one message per click.
+This code in [`app/celery_app.py`](backend/app/celery_app.py) runs in the Celery worker, on the reading side of the queue. The API only sends the tasks, one message per click.
 
 **`record_clicks`** is the Celery task. `record_clicks.delay(event)` sends a message to RabbitMQ; it does not run the function in the API.
 

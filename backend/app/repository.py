@@ -30,6 +30,17 @@ class LinkRepository(ABC):
     async def count_clicks(self, short_code: str, owner_id: int) -> int | None:
         """Return the saved clicks of the owner's link, or None if they own no such link."""
 
+    @abstractmethod
+    async def list_links(
+        self, owner_id: int, include_deleted: bool, limit: int, offset: int
+    ) -> tuple[list[tuple[URLMapping, int]], int, int]:
+        """Return one page of the owner's links with their clicks, newest first,
+        then the number of links and of clicks across all pages."""
+
+    @abstractmethod
+    async def list_clicks(self, short_code: str, limit: int, offset: int) -> list[ClickAnalytics]:
+        """Return one page of a link's clicks, newest first. Does not check the owner."""
+
 
 class SQLAlchemyLinkRepository(LinkRepository):
     def __init__(self, session: AsyncSession):
@@ -87,3 +98,41 @@ class SQLAlchemyLinkRepository(LinkRepository):
             .where(URLMapping.short_code == short_code, URLMapping.user_id == owner_id)
             .group_by(URLMapping.short_code)
         )
+
+    async def list_links(
+        self, owner_id: int, include_deleted: bool, limit: int, offset: int
+    ) -> tuple[list[tuple[URLMapping, int]], int, int]:
+        filters = [URLMapping.user_id == owner_id]
+        if not include_deleted:
+            filters.append(URLMapping.is_deleted.is_(False))
+        total = await self.session.scalar(select(func.count()).select_from(URLMapping).where(*filters))
+        total_clicks = await self.session.scalar(
+            select(func.count(ClickAnalytics.id))
+            .join(URLMapping, ClickAnalytics.short_code == URLMapping.short_code)
+            .where(*filters)
+        )
+        # Counted only for the rows of this page.
+        clicks = (
+            select(func.count(ClickAnalytics.id))
+            .where(ClickAnalytics.short_code == URLMapping.short_code)
+            .correlate(URLMapping)
+            .scalar_subquery()
+        )
+        result = await self.session.execute(
+            select(URLMapping, clicks)
+            .where(*filters)
+            .order_by(URLMapping.created_at.desc(), URLMapping.short_code.desc())
+            .limit(limit)
+            .offset(offset)
+        )
+        return [(row[0], row[1]) for row in result], total, total_clicks
+
+    async def list_clicks(self, short_code: str, limit: int, offset: int) -> list[ClickAnalytics]:
+        result = await self.session.scalars(
+            select(ClickAnalytics)
+            .where(ClickAnalytics.short_code == short_code)
+            .order_by(ClickAnalytics.clicked_at.desc(), ClickAnalytics.id.desc())
+            .limit(limit)
+            .offset(offset)
+        )
+        return list(result)

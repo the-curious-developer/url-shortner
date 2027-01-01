@@ -1,7 +1,7 @@
 from datetime import datetime, timezone
 from typing import Annotated
 
-from fastapi import APIRouter, Depends, Path, Request, Response
+from fastapi import APIRouter, Depends, Path, Query, Request, Response
 from fastapi.responses import RedirectResponse
 from pydantic import AwareDatetime, BaseModel
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -9,7 +9,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.database import get_async_session
 from app.models import User
 from app.repository import SQLAlchemyLinkRepository
-from app.service import URLMappingService
+from app.service import PAGE_SIZE, URLMappingService
 from app.users import current_user
 
 router = APIRouter(tags=["urls"])
@@ -30,9 +30,44 @@ class URLResponse(BaseModel):
     short_url: str
 
 
+class Click(BaseModel):
+    clicked_at: datetime
+    country: str | None
+    device_type: str | None
+    referrer: str | None
+
+
 class ClickCountResponse(BaseModel):
     short_code: str
+    clicks: int  # All clicks of the link.
+    # Present only when a page is asked for.
+    page: int | None = None
+    page_size: int | None = None
+    items: list[Click] | None = None
+    time_zone: str | None = None  # The zone of every clicked_at.
+
+
+class LinkSummary(BaseModel):
+    short_code: str
+    short_url: str
+    long_url: str
+    created_at: datetime
+    expires_at: datetime | None
+    is_deleted: bool
     clicks: int
+
+
+class LinkPage(BaseModel):
+    items: list[LinkSummary]
+    page: int
+    page_size: int
+    total: int  # Links across all pages.
+    total_clicks: int
+
+
+def as_utc(value: datetime | None) -> datetime | None:
+    """Mark a time read from MySQL, which stores UTC without a zone."""
+    return None if value is None else value.replace(tzinfo=timezone.utc)
 
 
 async def get_service(request: Request, session: Session) -> URLMappingService:
@@ -61,6 +96,33 @@ async def create(data: CreateURLInput, request: Request, owner: Owner, service: 
     return URLResponse(short_url=str(request.url_for("redirect", short_code=code)))
 
 
+@router.get("/api/v1/url")
+async def list_links(
+    request: Request,
+    owner: Owner,
+    service: Service,
+    page: Annotated[int, Query(ge=1, le=1_000_000)] = 1,
+    include_deleted: bool = False,
+) -> LinkPage:
+    # The user comes from the token, so nobody can list another user's links.
+    links, total, total_clicks = await service.list_links(owner, page, include_deleted)
+    items = [
+        LinkSummary(
+            short_code=link.short_code,
+            short_url=str(request.url_for("redirect", short_code=link.short_code)),
+            long_url=link.long_url,
+            created_at=as_utc(link.created_at),
+            expires_at=as_utc(link.expires_at),
+            is_deleted=link.is_deleted,
+            clicks=clicks,
+        )
+        for link, clicks in links
+    ]
+    return LinkPage(
+        items=items, page=page, page_size=PAGE_SIZE, total=total, total_clicks=total_clicks
+    )
+
+
 @router.put("/api/v1/url/{short_code}")
 @router.patch("/api/v1/url/{short_code}")
 async def update(
@@ -76,10 +138,30 @@ async def delete(short_code: ShortCode, owner: Owner, service: Service) -> Respo
     return Response(status_code=204)
 
 
-@router.get("/api/v1/url/{short_code}/clicks")
-async def click_count(short_code: ShortCode, owner: Owner, service: Service) -> ClickCountResponse:
-    clicks = await service.get_click_count(short_code, owner)
-    return ClickCountResponse(short_code=short_code, clicks=clicks)
+@router.get("/api/v1/url/{short_code}/clicks", response_model_exclude_unset=True)
+async def click_count(
+    short_code: ShortCode,
+    owner: Owner,
+    service: Service,
+    page: Annotated[int | None, Query(ge=1, le=1_000_000)] = None,
+) -> ClickCountResponse:
+    if page is None:
+        total = await service.get_click_count(short_code, owner)
+        return ClickCountResponse(short_code=short_code, clicks=total)
+    total, clicks = await service.list_clicks(short_code, owner, page)
+    items = [
+        Click(
+            clicked_at=as_utc(click.clicked_at),
+            country=click.country,
+            device_type=click.device_type,
+            referrer=click.referrer,
+        )
+        for click in clicks
+    ]
+    return ClickCountResponse(
+        short_code=short_code, clicks=total, page=page, page_size=PAGE_SIZE, items=items,
+        time_zone="UTC",
+    )
 
 
 @router.get("/{short_code}", status_code=302, response_class=RedirectResponse)

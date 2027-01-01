@@ -1,6 +1,6 @@
 x-app: &app
   image: url-shortener:local
-  build: .
+  build: ./backend
   environment:
     LOG_LEVEL: ${LOG_LEVEL:-INFO}
     JWT_SECRET: ${JWT_SECRET:?Set JWT_SECRET}

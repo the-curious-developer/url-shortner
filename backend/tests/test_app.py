@@ -10,9 +10,10 @@ from pathlib import Path
 import httpx
 import pytest
 
-ROOT = Path(__file__).parent.parent
+ROOT = Path(__file__).resolve().parents[2]
 COMPOSE = [
-    "docker", "compose", "-p", "url-shortener-test", "-f", "compose.yaml", "-f", "tests/compose.yaml",
+    "docker", "compose", "-p", "url-shortener-test",
+    "-f", "compose.yaml", "-f", "backend/tests/compose.yaml",
 ]
 ENV = {
     **os.environ,
@@ -272,3 +273,54 @@ def test_only_the_owner_sees_the_click_count(client, owner):
     assert clicks(client, code, {}).status_code == 401
     assert clicks(client, code, new_user(client)).status_code == 404
     assert clicks(client, "nosuchlink", owner).status_code == 404
+
+
+def test_links_are_listed_ten_per_page_newest_first(client):
+    headers = new_user(client)
+    codes = [shorten(client, headers) for _ in range(12)]
+    first = client.get("/api/v1/url", headers=headers).json()
+    second = client.get("/api/v1/url?page=2", headers=headers).json()
+    assert (first["total"], first["page_size"], second["page"]) == (12, 10, 2)
+    listed = [link["short_code"] for link in first["items"] + second["items"]]
+    assert len(first["items"]) == 10 and listed == codes[::-1]
+    assert client.get("/api/v1/url?page=3", headers=headers).json()["items"] == []
+
+
+def test_list_keeps_deleted_links_and_their_clicks_when_asked(client):
+    headers = new_user(client)
+    code = shorten(client, headers)
+    client.get(f"/{code}")
+    deadline = time.monotonic() + 40
+    while clicks(client, code, headers).json()["clicks"] < 1 and time.monotonic() < deadline:
+        time.sleep(1)
+    assert client.delete(f"/api/v1/url/{code}", headers=headers).status_code == 204
+    assert client.get("/api/v1/url", headers=headers).json()["total"] == 0
+    page = client.get("/api/v1/url?include_deleted=true", headers=headers).json()
+    assert (page["total"], page["total_clicks"]) == (1, 1)
+    assert page["items"][0]["is_deleted"] is True and page["items"][0]["clicks"] == 1
+
+
+def test_list_shows_only_your_own_links(client, owner):
+    shorten(client, owner)
+    assert client.get("/api/v1/url").status_code == 401
+    assert client.get("/api/v1/url", headers=new_user(client)).json()["total"] == 0
+    assert client.get("/api/v1/url?page=0", headers=owner).status_code == 422
+
+
+def test_owner_sees_the_details_of_each_click(client):
+    headers = new_user(client)
+    code = shorten(client, headers)
+    path = f"/api/v1/url/{code}/clicks?page=1"
+    assert client.get(path, headers=headers).json() == {
+        "short_code": code, "clicks": 0, "page": 1, "page_size": 10, "items": [],
+        "time_zone": "UTC",
+    }
+    client.get(f"/{code}", headers={"referer": "https://news.example/", "x-country-code": "in"})
+    deadline = time.monotonic() + 40
+    while clicks(client, code, headers).json()["clicks"] < 1 and time.monotonic() < deadline:
+        time.sleep(1)
+    click = client.get(path, headers=headers).json()["items"][0]
+    assert (click["country"], click["referrer"]) == ("IN", "https://news.example/")
+    assert click["clicked_at"].endswith("Z")
+    assert client.get(path).status_code == 401
+    assert client.get(path, headers=new_user(client)).status_code == 404

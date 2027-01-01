@@ -1,7 +1,7 @@
 from datetime import datetime
 
 from fastapi_users.db import SQLAlchemyBaseUserTable
-from sqlalchemy import BigInteger, CheckConstraint, ForeignKey, String, Text, text
+from sqlalchemy import BigInteger, CheckConstraint, ForeignKey, Index, String, Text, text
 from sqlalchemy.dialects.mysql import DATETIME
 from sqlalchemy.orm import Mapped, mapped_column
 
@@ -24,6 +24,8 @@ class User(SQLAlchemyBaseUserTable[int], Base):
 
 class URLMapping(Base):
     __tablename__ = "urls"
+    # Serves the newest-first list of one user's links.
+    __table_args__ = (Index("ix_urls_user_id_created_at", "user_id", "created_at", "short_code"),)
 
     # Holds a generated code (at most 11 characters) or a custom alias (at most 30).
     short_code: Mapped[str] = mapped_column(
@@ -33,6 +35,9 @@ class URLMapping(Base):
     user_id: Mapped[int] = mapped_column(ForeignKey("users.id"), index=True)
     is_deleted: Mapped[bool] = mapped_column(server_default=text("0"))
     expires_at: Mapped[datetime | None] = mapped_column(DATETIME(fsp=6))  # UTC
+    created_at: Mapped[datetime] = mapped_column(
+        DATETIME(fsp=6), server_default=text("CURRENT_TIMESTAMP(6)")
+    )
 
 
 class ClickAnalytics(Base):
