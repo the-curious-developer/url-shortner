@@ -27,8 +27,9 @@ class ShortCodeGeneratorBase62(ShortCodeGenerator):
     def _generate_base_62_string(cls, num: int) -> str:
         result = ""
         while num > 0:
-            num, remainder = divmod(num, 62)
+            remainder = num % 62
             result = cls.ALPHABET[remainder] + result
+            num = num // 62
         return result
 
     async def _lease_block(self) -> int:

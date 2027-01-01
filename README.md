@@ -607,6 +607,26 @@ Run `python3 main.py` for the demo, or `python3 main_with_thread.py` to see the 
 
 See the [`machine-coding/`](./machine-coding) folder for the actual code.
 
+## Production Project
+
+The [`app/`](./app) folder holds the production-style version of this design, built with FastAPI, MySQL, Redis, RabbitMQ and Celery.
+
+See [prod-project.md](./prod-project.md) for how it works: startup and shutdown, the click flow, and the event loop.
+
+## Design Decisions
+
+### Redis cache TTL: 3 days (revised after discussion)
+
+**Decision:** The final TTL for a cached redirect is **3 days**, replacing the earlier value of 30 seconds. A link that expires sooner is cached only until its own expiry.
+
+**Rationale:**
+
+- The application removes the Redis entry whenever a link is updated or deleted, after the database write succeeds. Freshness therefore does not depend mainly on the TTL.
+- A 30-second TTL sent repeat visits back to MySQL far more often than necessary in a read-heavy system.
+- The TTL clears out links that are no longer read. LRU eviction remains the limit when Redis memory is full.
+
+**Accepted risk:** If removing the entry fails, or a concurrent read caches the old value just after an update, Redis can serve the old destination, including that of a deleted link, for **up to 3 days**. This is longer than the brief staleness described in the HLD. A failed removal is logged as an **error** with the short code, so the fault can be investigated and fixed. The concurrent-read case does not fail, so it is not logged. Alerting on these errors is not yet set up.
+
 ## Run the FastAPI app
 
 **Docker** — start Docker Desktop, then run this from the repository root.
@@ -638,7 +658,7 @@ python -m alembic upgrade head
 Start the click worker in a second terminal with the virtual environment active.
 
 ```sh
-python -m celery -A app.analytics:celery worker --loglevel=INFO --concurrency=1
+python -m celery -A app.celery_app:celery worker --loglevel=INFO --concurrency=1
 ```
 
 **Local development** uses one Uvicorn process that reloads when files in `app/` change.
@@ -678,4 +698,38 @@ The tests start a temporary copy of the whole app with its own database, then re
 4. Visit the short URL for a 302 redirect. Use the same bearer token with `PATCH` or `PUT /api/v1/url/{short_code}` to change the destination, or `DELETE /api/v1/url/{short_code}` to soft-delete the link.
 5. Get a link's click count with `GET /api/v1/url/{short_code}/clicks`, using the owner's token. New clicks can take about 10 seconds to appear. Deleted and expired links keep their count.
 
-The worker flushes clicks after 100 events or 10 seconds. A trusted gateway can supply a two-letter `X-Country-Code` header. Without it, country is empty. Redis entries expire after 30 seconds. A failed cache invalidation can leave a stale redirect until expiry.
+The worker flushes clicks after 1,000 events or 10 seconds. A trusted gateway can supply a two-letter `X-Country-Code` header. Without it, country is empty. Redis entries expire after 3 days, or sooner when the link itself expires. A failed cache invalidation can leave a stale redirect until expiry.
+
+## Knowledge Points
+
+General concepts that came up while discussing the project. For how the app itself works, see [prod-project.md](./prod-project.md).
+
+**Python**
+
+- Plain Python runs your code line by line on one thread, so a slow call makes everything after it wait.
+- The GIL lets only one thread run Python code at a time. A thread waiting on the network or a database releases it, so threads still help with blocking calls.
+
+**asyncio**
+
+- An event loop runs on one thread. It can switch to another task only when the running task has to wait at an `await`.
+- Calling an `async` function without `await` does not run it. It returns a coroutine object, and Python warns if it is never awaited.
+- `await` is allowed only inside an `async` function.
+- `asyncio.run()` lets a synchronous function run an async function and wait until it finishes. It raises an error if an event loop is already running in that thread.
+
+**Servers**
+
+- A web server such as Nginx accepts HTTP requests, serves static files and forwards other requests. It can also balance load.
+- An application server such as Uvicorn runs your application code and produces the response.
+
+**Storage**
+
+- MySQL in Docker keeps its data in a Docker volume. On a Mac, it can grow only up to Docker's disk size limit.
+- With standard RDS for MySQL you pay for the storage you allocate. Storage autoscaling can increase it up to a limit you set.
+
+**Pydantic**
+
+Pydantic is a separate library that FastAPI is built on and installs with it. This project uses it for three things:
+
+- **Validating requests:** it checks incoming data against the declared types, converts values where it safely can and raises an error otherwise.
+- **Loading settings:** `pydantic-settings` reads values, including secrets, from environment variables or the `.env` file, validates them and provides them to the code. Kubernetes secrets passed as environment variables are read the same way.
+- **Hiding secrets:** a field declared as `SecretStr` prints as asterisks. The real value is returned only by `get_secret_value()`.

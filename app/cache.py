@@ -27,4 +27,5 @@ class LinkCache:
         try:
             await self.redis.delete(f"url:{code}")
         except RedisError:
-            logger.warning("Redis invalidation failed")
+            # An error, not a warning: the old destination stays cached until it expires.
+            logger.exception("Redis invalidation failed for short code %s", code)

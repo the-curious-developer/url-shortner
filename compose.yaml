@@ -43,7 +43,7 @@ services:
 
   worker:
     <<: *app
-    command: ["python", "-m", "celery", "-A", "app.analytics:celery", "worker", "--loglevel=INFO", "--concurrency=1"]
+    command: ["python", "-m", "celery", "-A", "app.celery_app:celery", "worker", "--loglevel=INFO", "--concurrency=1"]
     depends_on:
       migrate:
         condition: service_completed_successfully

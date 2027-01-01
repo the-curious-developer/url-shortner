@@ -15,7 +15,7 @@ from app.generator import ShortCodeGenerator
 from app.models import URLMapping
 from app.repository import LinkRepository
 
-CACHE_TTL_MS = 30_000
+CACHE_TTL_MS = 3 * 24 * 60 * 60 * 1000  # 3 days
 MAX_URL_LENGTH = 2048
 # Names used by routes, or kept free for them.
 RESERVED_ALIASES = {"api", "admin", "health", "login", "docs", "redoc"}
