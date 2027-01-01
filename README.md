@@ -609,7 +609,15 @@ See the [`machine-coding/`](./machine-coding) folder for the actual code.
 
 ## Run the FastAPI app
 
-From the repository root, use Python 3.11 or newer and a fresh virtual environment.
+**Docker** — start Docker Desktop, then run this from the repository root.
+
+```sh
+./start.sh
+```
+
+The script creates `.env` from the example if needed, generates a missing JWT secret, builds the image, starts MySQL, Redis and RabbitMQ, applies migrations, and starts Uvicorn and the click worker. Open [API docs](http://127.0.0.1:8000/docs) when the command finishes. Run `docker compose logs -f api worker` to follow logs or `docker compose down` to stop the stack. MySQL and RabbitMQ data persist across restarts.
+
+**Run Python on the host** — use Python 3.11 or newer and a fresh virtual environment. When connecting to the local Compose MySQL instance, set `export MYSQL_ALLOW_PUBLIC_KEY_RETRIEVAL=true` in each terminal that runs the API, worker, or migration. This allows the driver to fetch the MySQL public key during authentication. Use verified TLS or a pinned key for remote databases.
 
 ```sh
 python3 -m venv .venv
@@ -618,13 +626,28 @@ python -m pip install -r requirements.txt
 cp -n .env.example .env
 ```
 
-**Local development** uses one Uvicorn process.
+Set `JWT_SECRET` in `.env` once. Generate a value with `python -c 'import secrets; print(secrets.token_urlsafe(48))'`. Keep the same secret across API workers so they can verify each other's tokens.
+
+With Docker running, start the local services and migrate the database.
 
 ```sh
-python -m uvicorn app.main:app --no-access-log
+docker compose up -d --wait mysql redis rabbitmq
+python -m alembic upgrade head
 ```
 
-**Production** uses Gunicorn with two Uvicorn workers by default.
+Start the click worker in a second terminal with the virtual environment active.
+
+```sh
+python -m celery -A app.analytics:celery worker --loglevel=INFO --concurrency=1
+```
+
+**Local development** uses one Uvicorn process that reloads when files in `app/` change.
+
+```sh
+python -m uvicorn app.main:app --reload --reload-dir app --no-access-log
+```
+
+**Production** uses Gunicorn with two Uvicorn workers by default. The Docker image starts this way unless its command is overridden, as `compose.yaml` does for local development.
 
 ```sh
 python -m gunicorn app.main:app -k uvicorn_worker.UvicornWorker --workers "${WEB_CONCURRENCY:-2}" --bind "${GUNICORN_BIND:-127.0.0.1:8000}"
@@ -634,4 +657,25 @@ Set `WEB_CONCURRENCY` and `GUNICORN_BIND` in the shell to override the productio
 
 Open [API docs](http://127.0.0.1:8000/docs) or run `curl http://127.0.0.1:8000/health` in another terminal. The health endpoint returns `{"status":"ok"}` when the API is running. It checks only the API process. Set `LOG_LEVEL` in `.env` to control JSON logging.
 
-The API runs independently of the local infrastructure. With Docker running, start MySQL, Redis, and RabbitMQ using `docker compose up -d --wait`. The example credentials are for local development. Use `docker compose down` to stop the services and retain the MySQL and RabbitMQ volumes.
+The example credentials are for local development.
+
+### Run the tests
+
+With Docker running and the virtual environment active, run these commands from the repository root.
+
+```sh
+python -m pip install -r requirements-dev.txt
+python -m pytest
+```
+
+The tests start a temporary copy of the whole app with its own database, then remove it. They do not touch the running stack or its data.
+
+### Try the API
+
+1. Register with `POST /api/v1/user` using JSON fields `email`, `password` (8–256 characters) and optional `name`.
+2. Log in with `POST /api/v1/auth/login` using form fields `username` (your email) and `password`. The access token lasts one hour.
+3. Send `Authorization: Bearer <access_token>` with `POST /api/v1/url` and a JSON body such as `{"long_url":"https://example.com"}`. The long URL must use `https`, have a hostname and be at most 2048 characters. The response contains `short_url`. You can also send `alias`, a name of your own for the link, and `expires_at`, a future time with a timezone such as `2030-01-31T18:00:00Z`. An alias is 4–30 letters, digits, `-` or `_`. One with 7 or more characters needs a `-` or `_`, and reserved names such as `docs` are rejected.
+4. Visit the short URL for a 302 redirect. Use the same bearer token with `PATCH` or `PUT /api/v1/url/{short_code}` to change the destination, or `DELETE /api/v1/url/{short_code}` to soft-delete the link.
+5. Get a link's click count with `GET /api/v1/url/{short_code}/clicks`, using the owner's token. New clicks can take about 10 seconds to appear. Deleted and expired links keep their count.
+
+The worker flushes clicks after 100 events or 10 seconds. A trusted gateway can supply a two-letter `X-Country-Code` header. Without it, country is empty. Redis entries expire after 30 seconds. A failed cache invalidation can leave a stale redirect until expiry.

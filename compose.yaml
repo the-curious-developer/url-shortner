@@ -1,4 +1,55 @@
+x-app: &app
+  image: url-shortener:local
+  build: .
+  environment:
+    LOG_LEVEL: ${LOG_LEVEL:-INFO}
+    JWT_SECRET: ${JWT_SECRET:?Set JWT_SECRET}
+    MYSQL_HOST: mysql
+    MYSQL_ALLOW_PUBLIC_KEY_RETRIEVAL: "true"
+    MYSQL_DATABASE: ${MYSQL_DATABASE:?Set MYSQL_DATABASE}
+    MYSQL_USER: ${MYSQL_USER:?Set MYSQL_USER}
+    MYSQL_PASSWORD: ${MYSQL_PASSWORD:?Set MYSQL_PASSWORD}
+    REDIS_URL: redis://redis:6379/0
+    RABBITMQ_HOST: rabbitmq
+    RABBITMQ_DEFAULT_USER: ${RABBITMQ_DEFAULT_USER:?Set RABBITMQ_DEFAULT_USER}
+    RABBITMQ_DEFAULT_PASS: ${RABBITMQ_DEFAULT_PASS:?Set RABBITMQ_DEFAULT_PASS}
+
 services:
+  migrate:
+    <<: *app
+    command: ["python", "-m", "alembic", "upgrade", "head"]
+    depends_on:
+      mysql:
+        condition: service_healthy
+
+  api:
+    <<: *app
+    # Local development runs one Uvicorn process instead of the image's Gunicorn default.
+    command: ["python", "-m", "uvicorn", "app.main:app", "--host", "0.0.0.0", "--workers", "1", "--no-access-log"]
+    ports:
+      - "127.0.0.1:8000:8000"
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+      redis:
+        condition: service_healthy
+      rabbitmq:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=2)"]
+      interval: 3s
+      timeout: 3s
+      retries: 10
+
+  worker:
+    <<: *app
+    command: ["python", "-m", "celery", "-A", "app.analytics:celery", "worker", "--loglevel=INFO", "--concurrency=1"]
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+      rabbitmq:
+        condition: service_healthy
+
   mysql:
     image: mysql:8.4
     environment:
@@ -28,7 +79,9 @@ services:
       retries: 10
 
   rabbitmq:
-    image: rabbitmq:4-management
+    image: rabbitmq:4.4.2-management
+    # RabbitMQ stores data under its hostname. Keep it fixed so queued clicks survive recreation.
+    hostname: rabbitmq
     environment:
       RABBITMQ_DEFAULT_USER: ${RABBITMQ_DEFAULT_USER:?Set RABBITMQ_DEFAULT_USER}
       RABBITMQ_DEFAULT_PASS: ${RABBITMQ_DEFAULT_PASS:?Set RABBITMQ_DEFAULT_PASS}
