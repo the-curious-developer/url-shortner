@@ -51,20 +51,19 @@ that split the work: the **control plane** decides and records what
 ---
 
 ## End-to-End Flow: A Real Sequence Diagram Per Scenario
-Every earlier section, as actual UML sequence diagrams (Mermaid —
-renders as real lifelines + arrows in VS Code, GitHub, Obsidian, etc,
-not ASCII text). One diagram per real-world scenario, so each one
-stays short and readable on its own.
-
-**Reading the arrows:** a **solid arrow** (`->>`) is a direct call or
-write. A **dashed arrow** (`-->>`) is "X is watching the API Server
-and just noticed this" — not a direct call. This is the single most
-important fact about how Kubernetes is wired: **nothing here ever
-calls another component directly** — every dashed arrow is really
-"watching etcd through the API Server," never a live connection to
-the thing it reacts to.
+- **If you're reading this for the first time, or revising the
+  concept from scratch, read the whole document first, and come to
+  this section last.**
+- **The one rule behind every diagram below:** every watcher —
+  Scheduler, every controller, kubelet, kube-proxy, the Gateway, and
+  kube-dns — first pulls the full list from the API Server once at
+  startup, then only ever gets pushed each later change after that.
+- To see the diagrams in full screen, and with interactive colors,
+  you can visit [mermaid.live](https://mermaid.live).
 
 ### 1. Fresh deploy + becoming ready for traffic
+
+**1a — getting the pod scheduled:**
 ```mermaid
 sequenceDiagram
     participant User
@@ -73,42 +72,54 @@ sequenceDiagram
     participant DC as Deployment Ctrl
     participant RSC as ReplicaSet Ctrl
     participant Sched as Scheduler
-    participant Kubelet
-    participant EPS as EndpointSlice Ctrl
 
     User->>API: kubectl apply (Deployment YAML)
     API->>etcd: write Deployment record
+    etcd-->>API: write acknowledged
     API-->>DC: push: new Deployment (DC is watching)
     DC->>API: create ReplicaSet record
     API->>etcd: write ReplicaSet record
+    etcd-->>API: write acknowledged
     API-->>RSC: push: new ReplicaSet (RSC is watching)
     RSC->>API: create N Pod records (node: empty)
     API->>etcd: write Pod records
+    etcd-->>API: write acknowledged
     API-->>Sched: push: unscheduled Pod (Sched is watching)
-    Sched->>API: read Node records (free CPU/mem per worker)
+    Sched->>API: read Node records
     API->>etcd: read Node records
     etcd-->>API: Node records
     API-->>Sched: Node records
     Sched->>API: assign worker, write node name
     API->>etcd: update Pod record (node name)
+    etcd-->>API: write acknowledged
+```
+
+**1b — starting it and going live (continues right after 1a):**
+```mermaid
+sequenceDiagram
+    participant API as API Server
+    participant etcd
+    participant Kubelet
+    participant Reg as Image Registry (e.g. ECR)
+    participant EPS as EndpointSlice Ctrl
+
     API-->>Kubelet: push: Pod assigned to this worker (Kubelet is watching)
-    Kubelet->>API: pull image, start containers
+    Kubelet->>Reg: pull image (straight from the registry, not via API Server)
+    Reg-->>Kubelet: image
+    Note over Kubelet: starts containers locally
     Kubelet->>API: readiness probe passes, Pod = Ready
     API->>etcd: update Pod record (Ready)
+    etcd-->>API: write acknowledged
     API-->>EPS: push: Pod is Ready (EPS is watching)
     EPS->>API: write ready Pod IP list for the Service
     API->>etcd: write EndpointSlice record
+    etcd-->>API: write acknowledged
 ```
-Note: every arrow above into or out of **etcd** goes through the
-**API Server only** — no other component ever touches etcd directly,
-for a read or a write. The "push: ... (X is watching)" lines are the
-one long-lived **watch connection** each controller opened with the
-API server up front; every later change just flows down that same
-connection. Only the Scheduler's node-picking read is drawn in full
-(read → etcd → read → push back) to show the shape — kubelet pulling
-its pod spec, and the controllers reading their own object's details,
-follow the exact same read path through the API server, just not
-drawn arrow-by-arrow here to keep this readable.
+Every box only ever talks to **API Server** — never to each other
+directly — and **API Server** is the only box that ever touches
+**etcd**, with the write always acknowledged back before anything
+downstream is notified. Every "push" step is that controller's own
+long-lived watch connection firing; every other step is a direct call.
 
 ### 2. An external request arrives
 ```mermaid
@@ -131,7 +142,7 @@ sequenceDiagram
 ```mermaid
 sequenceDiagram
     participant App as App Pod
-    participant DNS as CoreDNS
+    participant DNS as kube-dns
     participant KP as kube-proxy (same worker)
     participant RMQ as RabbitMQ Pod
 
@@ -154,19 +165,30 @@ sequenceDiagram
     participant Sched as Scheduler
     participant Kubelet
 
-    MS->>HPA: CPU % per pod
+    MS->>HPA: CPU percent per pod
     HPA->>API: raise Deployment's replica count
     API->>etcd: update Deployment record (replicas)
+    etcd-->>API: write acknowledged
     API-->>RSC: push: new desired count (RSC is watching)
     RSC->>API: create more Pod records
     API->>etcd: write new Pod records
-    Note over RSC,Kubelet: same chain as a fresh deploy, from here:
+    etcd-->>API: write acknowledged
     API-->>Sched: push: unscheduled Pod (Sched is watching)
-    Sched->>API: read Node records, then assign worker
-    API->>etcd: read Node records; update Pod (node name)
+    Sched->>API: read Node records
+    API->>etcd: read Node records
+    etcd-->>API: Node records
+    API-->>Sched: Node records
+    Sched->>API: assign worker
+    API->>etcd: update Pod record (node name)
+    etcd-->>API: write acknowledged
     API-->>Kubelet: push: Pod assigned to this worker
     Kubelet->>API: pull image, start containers, Ready
+    API->>etcd: update Pod record (Ready)
+    etcd-->>API: write acknowledged
 ```
+From the **ReplicaSet Ctrl** step onward this is the exact same chain
+as Diagram 1a/1b — the HPA only ever changes one number on the
+Deployment; everything after that is identical to a fresh deploy.
 
 ### 5. Workers are full — node autoscaler adds a machine
 ```mermaid
@@ -178,19 +200,25 @@ sequenceDiagram
     participant AWS
     participant NewKubelet as New Worker's kubelet
 
-    Sched->>API: no room — mark Pod Pending / Unschedulable
-    API->>etcd: update Pod record (Pending)
+    Sched->>API: no room - mark Pod Pending/Unschedulable
+    API->>etcd: write Pod record (Pending)
+    etcd-->>API: write acknowledged
     API-->>CAS: push: Pending Pod (CAS is watching)
     CAS->>AWS: add one more worker to the Node Group
     AWS->>NewKubelet: boots new EC2 machine
     NewKubelet->>API: registers as a new Node
     API->>etcd: write Node record
+    etcd-->>API: write acknowledged
     API-->>Sched: push: new Node available (Sched is watching)
-    Sched->>API: read Node records, retry placement
-    API->>etcd: read Node records
     Sched->>API: assigns the waiting Pod to the new Node
     API->>etcd: update Pod record (node name)
+    etcd-->>API: write acknowledged
 ```
+**Scheduler** and **Cluster Autoscaler** never talk to each other —
+the Pending Pod record, sitting in etcd, is the only thing that
+connects them. Every write now shows the round trip: the writer only
+ever hands data to the **API Server**, which writes to **etcd** and
+gets an acknowledgment back, before anything downstream is notified.
 
 ### 6. A single container crashes (pod itself is fine)
 ```mermaid
@@ -216,16 +244,25 @@ sequenceDiagram
     Kubelet--xAPI: heartbeat stops arriving
     NLC->>API: read Node records (stale heartbeat check)
     API->>etcd: read Node records
-    NLC->>API: marks Node NotReady + taints it
-    API->>etcd: update Node record (NotReady + taint)
-    Note over NLC: waits a grace period (~5 min)
+    etcd-->>API: Node records
+    API-->>NLC: Node records
+    NLC->>API: marks Node NotReady plus taints it
+    API->>etcd: update Node record (NotReady, taint)
+    etcd-->>API: write acknowledged
+    Note over NLC: waits a grace period (about 5 min)
     NLC->>API: evicts (deletes) that worker's Pod records
     API->>etcd: delete those Pod records
+    etcd-->>API: delete acknowledged
     API-->>RSC: push: count dropped below desired (RSC is watching)
     RSC->>API: create replacement Pod records
     API->>etcd: write new Pod records
-    Note over RSC,Sched: same chain as a fresh deploy,<br/>on a different worker, from here
+    etcd-->>API: write acknowledged
+    Note over RSC,Sched: same chain as a fresh deploy, on a different worker, from here
 ```
+The dashed arrow is an *absence* — kubelet stops sending, it doesn't
+send a message. Node Lifecycle Ctrl only notices because it's
+watching the Node record's last-heartbeat timestamp go stale. From
+**ReplicaSet Ctrl** onward, same chain as Diagram 1 again.
 
 **One line per scenario, for quick recall:**
 - **Fresh deploy:** Deployment → ReplicaSet → Pod (no node) →
