@@ -68,7 +68,8 @@ the thing it reacts to.
 ```mermaid
 sequenceDiagram
     participant User
-    participant API as API Server (+ etcd)
+    participant API as API Server
+    participant etcd
     participant DC as Deployment Ctrl
     participant RSC as ReplicaSet Ctrl
     participant Sched as Scheduler
@@ -76,18 +77,23 @@ sequenceDiagram
     participant EPS as EndpointSlice Ctrl
  
     User->>API: kubectl apply (Deployment YAML)
-    Note over API: writes Deployment record
+    API->>etcd: write Deployment record
     DC-->>API: watching: sees new Deployment
     DC->>API: create ReplicaSet record
+    API->>etcd: write ReplicaSet record
     RSC-->>API: watching: sees new ReplicaSet
     RSC->>API: create N Pod records (node: empty)
+    API->>etcd: write Pod records
     Sched-->>API: watching: sees unscheduled Pods
     Sched->>API: assign worker, write node name
+    API->>etcd: update Pod record (node name)
     Kubelet-->>API: watching: sees Pod assigned to it
     Kubelet->>API: pull image, start containers
     Kubelet->>API: readiness probe passes, Pod = Ready
+    API->>etcd: update Pod record (Ready)
     EPS-->>API: watching: sees Pod go Ready
     EPS->>API: write ready Pod IP list for the Service
+    API->>etcd: write EndpointSlice record
 ```
  
 ### 2. An external request arrives
@@ -129,14 +135,17 @@ sequenceDiagram
     participant MS as Metrics Server
     participant HPA as HPA Controller
     participant API as API Server
+    participant etcd
     participant RSC as ReplicaSet Ctrl
     participant Sched as Scheduler
     participant Kubelet
  
     MS->>HPA: CPU % per pod
     HPA->>API: raise Deployment's replica count
+    API->>etcd: update Deployment record (replicas)
     RSC-->>API: watching: sees new desired count
     RSC->>API: create more Pod records
+    API->>etcd: write new Pod records
     Note over RSC,Kubelet: same chain as a fresh deploy, from here:
     Sched-->>API: watching: sees unscheduled Pods
     Sched->>API: assign worker
@@ -149,17 +158,21 @@ sequenceDiagram
 sequenceDiagram
     participant Sched as Scheduler
     participant API as API Server
+    participant etcd
     participant CAS as Cluster Autoscaler
     participant AWS
     participant NewKubelet as New Worker's kubelet
  
     Sched->>API: no room — mark Pod Pending / Unschedulable
+    API->>etcd: update Pod record (Pending)
     CAS-->>API: watching: sees that Pending Pod
     CAS->>AWS: add one more worker to the Node Group
     AWS->>NewKubelet: boots new EC2 machine
     NewKubelet->>API: registers as a new Node
+    API->>etcd: write Node record
     Sched-->>API: watching: retries placement
     Sched->>API: assigns the waiting Pod to the new Node
+    API->>etcd: update Pod record (node name)
 ```
  
 ### 6. A single container crashes (pod itself is fine)
@@ -178,6 +191,7 @@ sequenceDiagram
 sequenceDiagram
     participant Kubelet as Dead Worker's kubelet
     participant API as API Server
+    participant etcd
     participant NLC as Node Lifecycle Ctrl
     participant RSC as ReplicaSet Ctrl
     participant Sched as Scheduler
@@ -185,10 +199,13 @@ sequenceDiagram
     Kubelet--xAPI: heartbeat stops arriving
     NLC-->>API: watching: notices missing heartbeats (~40s)
     NLC->>API: marks Node NotReady + taints it
+    API->>etcd: update Node record (NotReady + taint)
     Note over NLC: waits a grace period (~5 min)
     NLC->>API: evicts (deletes) that worker's Pod records
+    API->>etcd: delete those Pod records
     RSC-->>API: watching: sees count dropped below desired
     RSC->>API: create replacement Pod records
+    API->>etcd: write new Pod records
     Note over RSC,Sched: same chain as a fresh deploy,<br/>on a different worker, from here
 ```
  
