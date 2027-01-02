@@ -1,10 +1,10 @@
 # Kubernetes Core Concepts — Notes
- 
+
 ## Cluster Overview: Control Plane + Worker Nodes
 Before the details, here's the whole cluster at a glance — two halves
 that split the work: the **control plane** decides and records what
 *should* be running, the **worker nodes** actually run it.
- 
+
 ```
 +-------------------------------------------------------------+
 |            CONTROL PLANE  (managed by AWS on EKS)           |
@@ -13,11 +13,11 @@ that split the work: the **control plane** decides and records what
 | | API Server |  | etcd |  | Scheduler |  | Controller Mgr | |
 | +------------+  +------+  +-----------+  +----------------+ |
 +-------------------------------------------------------------+
- 
+
         |  kubelet registers + sends heartbeat / pod status
         |  scheduler assigns pods to this worker
         v
- 
+
 +----------------------------------------------+
 | WORKER NODE  (EC2 instance, in a Node Group) |
 +----------------------------------------------+
@@ -26,7 +26,7 @@ that split the work: the **control plane** decides and records what
 | +---------+  +------------+  +------------+  |
 +----------------------------------------------+
 ```
- 
+
 - **Control plane** (you never run this yourself on EKS — AWS manages
   it): the **API server** is the only door in or out; **etcd** is the
   single source of truth (every object — Deployment, ReplicaSet, Pod,
@@ -47,15 +47,15 @@ that split the work: the **control plane** decides and records what
 - There are normally **multiple worker nodes** (a Node Group) and
   **multiple copies of each control-plane component** for redundancy —
   this diagram shows one of each to keep it simple.
- 
+
 ---
- 
+
 ## End-to-End Flow: A Real Sequence Diagram Per Scenario
 Every earlier section, as actual UML sequence diagrams (Mermaid —
 renders as real lifelines + arrows in VS Code, GitHub, Obsidian, etc,
 not ASCII text). One diagram per real-world scenario, so each one
 stays short and readable on its own.
- 
+
 **Reading the arrows:** a **solid arrow** (`->>`) is a direct call or
 write. A **dashed arrow** (`-->>`) is "X is watching the API Server
 and just noticed this" — not a direct call. This is the single most
@@ -63,7 +63,7 @@ important fact about how Kubernetes is wired: **nothing here ever
 calls another component directly** — every dashed arrow is really
 "watching etcd through the API Server," never a live connection to
 the thing it reacts to.
- 
+
 ### 1. Fresh deploy + becoming ready for traffic
 ```mermaid
 sequenceDiagram
@@ -75,27 +75,41 @@ sequenceDiagram
     participant Sched as Scheduler
     participant Kubelet
     participant EPS as EndpointSlice Ctrl
- 
+
     User->>API: kubectl apply (Deployment YAML)
     API->>etcd: write Deployment record
-    DC-->>API: watching: sees new Deployment
+    API-->>DC: push: new Deployment (DC is watching)
     DC->>API: create ReplicaSet record
     API->>etcd: write ReplicaSet record
-    RSC-->>API: watching: sees new ReplicaSet
+    API-->>RSC: push: new ReplicaSet (RSC is watching)
     RSC->>API: create N Pod records (node: empty)
     API->>etcd: write Pod records
-    Sched-->>API: watching: sees unscheduled Pods
+    API-->>Sched: push: unscheduled Pod (Sched is watching)
+    Sched->>API: read Node records (free CPU/mem per worker)
+    API->>etcd: read Node records
+    etcd-->>API: Node records
+    API-->>Sched: Node records
     Sched->>API: assign worker, write node name
     API->>etcd: update Pod record (node name)
-    Kubelet-->>API: watching: sees Pod assigned to it
+    API-->>Kubelet: push: Pod assigned to this worker (Kubelet is watching)
     Kubelet->>API: pull image, start containers
     Kubelet->>API: readiness probe passes, Pod = Ready
     API->>etcd: update Pod record (Ready)
-    EPS-->>API: watching: sees Pod go Ready
+    API-->>EPS: push: Pod is Ready (EPS is watching)
     EPS->>API: write ready Pod IP list for the Service
     API->>etcd: write EndpointSlice record
 ```
- 
+Note: every arrow above into or out of **etcd** goes through the
+**API Server only** — no other component ever touches etcd directly,
+for a read or a write. The "push: ... (X is watching)" lines are the
+one long-lived **watch connection** each controller opened with the
+API server up front; every later change just flows down that same
+connection. Only the Scheduler's node-picking read is drawn in full
+(read → etcd → read → push back) to show the shape — kubelet pulling
+its pod spec, and the controllers reading their own object's details,
+follow the exact same read path through the API server, just not
+drawn arrow-by-arrow here to keep this readable.
+
 ### 2. An external request arrives
 ```mermaid
 sequenceDiagram
@@ -103,7 +117,7 @@ sequenceDiagram
     participant LB as AWS Load Balancer
     participant GW as Gateway Pod
     participant Pod as App Pod
- 
+
     Note over GW: already holds, in memory:<br/>HTTPRoute (path rules) +<br/>EndpointSlice (ready pod IPs)
     Client->>LB: HTTPS request
     LB->>GW: forwards request
@@ -112,7 +126,7 @@ sequenceDiagram
     GW-->>LB: response
     LB-->>Client: response
 ```
- 
+
 ### 3. One pod calls another by name (e.g. app → RabbitMQ)
 ```mermaid
 sequenceDiagram
@@ -120,7 +134,7 @@ sequenceDiagram
     participant DNS as CoreDNS
     participant KP as kube-proxy (same worker)
     participant RMQ as RabbitMQ Pod
- 
+
     App->>DNS: resolve "rabbitmq" service name
     DNS-->>App: Service's virtual IP (from in-memory table)
     App->>KP: send request to virtual IP
@@ -128,7 +142,7 @@ sequenceDiagram
     KP->>RMQ: forwards request
     RMQ-->>App: response
 ```
- 
+
 ### 4. Traffic spike — pod autoscaler (HPA) scales out
 ```mermaid
 sequenceDiagram
@@ -139,20 +153,21 @@ sequenceDiagram
     participant RSC as ReplicaSet Ctrl
     participant Sched as Scheduler
     participant Kubelet
- 
+
     MS->>HPA: CPU % per pod
     HPA->>API: raise Deployment's replica count
     API->>etcd: update Deployment record (replicas)
-    RSC-->>API: watching: sees new desired count
+    API-->>RSC: push: new desired count (RSC is watching)
     RSC->>API: create more Pod records
     API->>etcd: write new Pod records
     Note over RSC,Kubelet: same chain as a fresh deploy, from here:
-    Sched-->>API: watching: sees unscheduled Pods
-    Sched->>API: assign worker
-    Kubelet-->>API: watching: sees Pod assigned to it
+    API-->>Sched: push: unscheduled Pod (Sched is watching)
+    Sched->>API: read Node records, then assign worker
+    API->>etcd: read Node records; update Pod (node name)
+    API-->>Kubelet: push: Pod assigned to this worker
     Kubelet->>API: pull image, start containers, Ready
 ```
- 
+
 ### 5. Workers are full — node autoscaler adds a machine
 ```mermaid
 sequenceDiagram
@@ -162,30 +177,32 @@ sequenceDiagram
     participant CAS as Cluster Autoscaler
     participant AWS
     participant NewKubelet as New Worker's kubelet
- 
+
     Sched->>API: no room — mark Pod Pending / Unschedulable
     API->>etcd: update Pod record (Pending)
-    CAS-->>API: watching: sees that Pending Pod
+    API-->>CAS: push: Pending Pod (CAS is watching)
     CAS->>AWS: add one more worker to the Node Group
     AWS->>NewKubelet: boots new EC2 machine
     NewKubelet->>API: registers as a new Node
     API->>etcd: write Node record
-    Sched-->>API: watching: retries placement
+    API-->>Sched: push: new Node available (Sched is watching)
+    Sched->>API: read Node records, retry placement
+    API->>etcd: read Node records
     Sched->>API: assigns the waiting Pod to the new Node
     API->>etcd: update Pod record (node name)
 ```
- 
+
 ### 6. A single container crashes (pod itself is fine)
 ```mermaid
 sequenceDiagram
     participant C as Container
     participant Kubelet
- 
+
     C--xKubelet: crashes (OOMKilled, or app exception)
     Note over Kubelet: restarts the SAME container<br/>inside the SAME pod —<br/>no API Server round-trip,<br/>no ReplicaSet/Scheduler involved at all
     Kubelet->>C: starts it again
 ```
- 
+
 ### 7. A whole worker machine dies
 ```mermaid
 sequenceDiagram
@@ -195,20 +212,21 @@ sequenceDiagram
     participant NLC as Node Lifecycle Ctrl
     participant RSC as ReplicaSet Ctrl
     participant Sched as Scheduler
- 
+
     Kubelet--xAPI: heartbeat stops arriving
-    NLC-->>API: watching: notices missing heartbeats (~40s)
+    NLC->>API: read Node records (stale heartbeat check)
+    API->>etcd: read Node records
     NLC->>API: marks Node NotReady + taints it
     API->>etcd: update Node record (NotReady + taint)
     Note over NLC: waits a grace period (~5 min)
     NLC->>API: evicts (deletes) that worker's Pod records
     API->>etcd: delete those Pod records
-    RSC-->>API: watching: sees count dropped below desired
+    API-->>RSC: push: count dropped below desired (RSC is watching)
     RSC->>API: create replacement Pod records
     API->>etcd: write new Pod records
     Note over RSC,Sched: same chain as a fresh deploy,<br/>on a different worker, from here
 ```
- 
+
 **One line per scenario, for quick recall:**
 - **Fresh deploy:** Deployment → ReplicaSet → Pod (no node) →
   Scheduler assigns → kubelet starts it → Ready → EndpointSlice updates.
@@ -225,18 +243,18 @@ sequenceDiagram
 - **A whole worker dies:** Node Lifecycle Controller evicts its pods
   once heartbeats stop and the grace period passes → same fresh-deploy
   chain recreates them elsewhere.
- 
+
 ---
- 
+
 ## The Core Idea: Desired State
 Kubernetes doesn't take one-time orders — you declare a *desired state*
 (e.g. "3 copies of this app running"), and a control loop continuously
 compares that to reality and fixes any gap. This loop never stops.
- 
+
 ---
- 
+
 ## Pods
- 
+
 ```
 ┌───────────────────────────────┐
 │              POD              │
@@ -247,7 +265,7 @@ compares that to reality and fixes any gap. This loop never stops.
 private IP, ephemeral - runs on a Worker Node
 containers share localhost + storage
 ```
- 
+
 - Smallest deployable unit in Kubernetes. Runs on worker nodes, not the
   control plane.
 - Usually one container per pod, but can hold more than one
@@ -264,11 +282,11 @@ containers share localhost + storage
   replaced. Nothing ever talks to a pod directly by IP.
 - Local pod storage is temporary and vanishes when the pod dies; data
   that must survive lives in a separate volume or an external database.
- 
+
 ---
- 
+
 ## Deployments & ReplicaSets
- 
+
 ```
 ┌──────────────────┐         ┌────────────┐         ┌─────────┐
 │ Deployment       │ -owns-> │ ReplicaSet │ -owns-> │ Pod  x3 │
@@ -278,7 +296,7 @@ containers share localhost + storage
 ```
 - Deployment → rollout/rollback happens **between ReplicaSets**
 - ReplicaSet → create/delete **pod records** to match desired count
- 
+
 - A **Deployment** is a Kubernetes object (a file you write and `kubectl
   apply`), not a wrapper that "runs" anything itself. It declares desired
   state: which container image, how many replicas, a selector label, and
@@ -308,20 +326,20 @@ containers share localhost + storage
   Stateful pieces like Redis/RabbitMQ/MySQL often use a different object
   (StatefulSet) or, on AWS, are run outside the cluster entirely as
   managed services (ElastiCache, Amazon MQ, RDS).
- 
+
 **Division of responsibility:**
- 
+
 | Component | Manages | Never touches |
 |---|---|---|
 | Deployment controller | ReplicaSets (versions, rollout/rollback) | Pods |
 | ReplicaSet controller | Pod *records* (create/delete to match count) | Containers |
 | Scheduler | Assigning a node to each unscheduled pod record | Running containers |
 | kubelet (on node) | Starting/restarting actual containers, health probes, status reporting | etcd directly |
- 
+
 ---
- 
+
 ## Services
- 
+
 ```
                 traffic
                    |
@@ -337,7 +355,7 @@ containers share localhost + storage
 └─────┘   └─────┘   └─────┘
 (all pods matching the Service's selector label)
 ```
- 
+
 - Pods' IPs change constantly, so something needs to provide one stable
   address in front of a group of pods — that's a **Service**.
 - A Service has a **selector** — the label it looks for. Any pod carrying
@@ -354,16 +372,16 @@ containers share localhost + storage
 - Default traffic spreading across pods behind a Service is effectively
   random, not a managed round-robin by default (though some proxy modes
   can do true round-robin).
- 
+
 ---
- 
+
 ## Namespaces
 - A namespace is like a folder inside one cluster — used to separate
   environments (dev/staging/prod) or teams within a single cluster.
 - Object names only need to be unique within their own namespace.
- 
+
 ---
- 
+
 ## Config & Secrets
 - **ConfigMap** — plain, non-sensitive settings (env-var style config).
 - **Secret** — for sensitive values like passwords. Important caveat: by
@@ -378,16 +396,16 @@ containers share localhost + storage
   in-cluster, needs an IAM role on EKS) to sync it automatically into a
   Kubernetes Secret. Never commit a Secret manifest with real values to
   git.
- 
+
 ---
- 
+
 ## Getting Traffic In: Gateway (successor to Ingress)
- 
+
 ```
  Internet ──► AWS Load Balancer ──► Gateway ──► Service ──► Pod
              (public IP,           (public door;   (picked      (by label
               port 443)             TLS/ACM here)   by path)      selector)
- 
+
 ┌──────────────────────────────────────────────┐
 │ Gateway holds the attached HTTPRoute's path  │
 │ rules (/links -> API Service, /notify ->     │
@@ -397,12 +415,12 @@ containers share localhost + storage
 │ own - it hits the Gateway, which uses those  │
 │ rules to pick the Service to forward to.     │
 └──────────────────────────────────────────────┘
- 
+
    Gateway + HTTPRoute = config only (no traffic moves by themselves)
    AWS Load Balancer Controller (pods on worker nodes) reads both and
    provisions/configures the real load balancer
 ```
- 
+
 - All pods and Services only have **private IPs** — nothing inside the
   cluster is reachable from the internet by default.
 - **Ingress** was the original object for exposing services publicly —
@@ -436,17 +454,17 @@ containers share localhost + storage
   data) → Service (by label selector) → healthy Pod.
 - Only services meant to be public (API, notification service) get an
   HTTPRoute. Internal-only services (Redis, RabbitMQ) never get one.
- 
+
 ---
- 
+
 ## Health Probes (run by kubelet, not the Deployment)
- 
+
 ```
  kubelet ──calls──► GET /health (liveness)   fail ──► restart container (same pod)
  kubelet ──calls──► GET /health (readiness)  fail ──► Service withholds traffic
                                               pass ──► pod added back to routing
 ```
- 
+
 - Probes exist because a container process can be "running" but the app
   inside can be stuck, overloaded, or still starting up — Kubernetes
   wouldn't otherwise know the difference. Probes are defined in the pod
@@ -459,21 +477,21 @@ containers share localhost + storage
   until it passes again. Used for slow startups (e.g. waiting on
   MySQL/Redis connections) and is also what rolling updates wait on
   before retiring an old pod.
- 
+
 ---
- 
+
 ## Container failure vs. Pod failure — the full distinction
- 
+
 ```
  Container crash / OOM ──► handled LOCALLY by kubelet ──► restart in same pod
                                                            (no ReplicaSet involved)
- 
+
  Whole Node goes down ──► kubelet heartbeat stops ──► control plane marks
                           pods down ──► ReplicaSet controller creates
                           replacement pod records ──► scheduler assigns
                           them to OTHER healthy nodes
 ```
- 
+
 - **Container-level failure** (e.g. OOM kill by the node's Linux kernel,
   liveness probe failure, app crash): handled entirely **locally by the
   kubelet** on that node. It restarts the container **inside the same
@@ -488,11 +506,11 @@ containers share localhost + storage
 - The kubelet continuously reports **both** container-level status
   (running/crashed/ready, restart counts) *and* pod-level status, plus a
   regular **node heartbeat** to the control plane.
- 
+
 ---
- 
+
 ## The Control Plane, etcd, and Controllers
- 
+
 Every Kubernetes object — Deployment, ReplicaSet, Pod, Service, Node — is
 just **data stored in etcd**, the control plane's small key-value
 database (accessed only through the **API server**, the front door of
@@ -500,7 +518,7 @@ the control plane). Objects themselves don't "do" anything; separate
 programs called **controllers** read that data and act on it. All the
 built-in controllers run together inside one control-plane program
 called the **controller manager**.
- 
+
 ```
  kubectl apply
        |
@@ -533,12 +551,12 @@ called the **controller manager**.
 │ runs probes, reports status           │
 └───────────────────────────────────────┘
 ```
- 
+
 ```
 etcd - what's actually sitting inside it (a record per object, keyed
 by kind + name; every one of these is read/written only via the API
 server, never directly):
- 
+
 ┌────────────────────────────────────────────────────────────────────┐
 │ kind: Deployment   name: url-shortener-api       replicas: 3       │
 │ kind: ReplicaSet   name: url-shortener-api-7f9d   desired: 3       │
@@ -548,13 +566,13 @@ server, never directly):
 │ kind: Service      name: url-shortener-api       selector: app=api │
 │ kind: Node         name: w1   cpu-free: 2.1       heartbeat: ok    │
 └────────────────────────────────────────────────────────────────────┘
- 
+
 -> The Deployment controller reads/writes the Deployment + ReplicaSet
    records. The ReplicaSet controller reads/writes the Pod records.
    The Scheduler fills in each Pod's empty "node" field. None of them
    touch each other's records.
 ```
- 
+
 **The control plane has four main parts:**
 1. **API server** — the only component that talks to etcd. Every other
    component (controllers, scheduler, every kubelet) reads and writes
@@ -563,9 +581,9 @@ server, never directly):
 3. **Scheduler** — assigns a node to each unscheduled pod record.
 4. **Controller manager** — hosts all built-in controllers (Deployment
    controller, ReplicaSet controller, etc.), each with a narrow job.
- 
+
 ### The full chain for a fresh Deployment (e.g. 1 pod, 2 containers)
- 
+
 ```
  kubectl apply  ──►  [1] API server writes Deployment record to etcd
                               │
@@ -586,7 +604,7 @@ server, never directly):
                               ▼
        readiness probe passes ──► pod marked Ready
 ```
- 
+
 1. You `kubectl apply` the Deployment YAML → the API server writes a
    **Deployment record** into etcd.
 2. The **Deployment controller** reads that record and creates a new
@@ -621,9 +639,9 @@ server, never directly):
       ready.
 - Both containers of a multi-container pod always land on the same
   worker together.
- 
+
 ### From "ready" to receiving traffic
- 
+
 ```
  kubelet marks pod Ready ──► EndpointSlice controller notices
                               │
@@ -635,7 +653,7 @@ server, never directly):
         kube-proxy (on every worker) reads it ──► writes real
         routing rules ──► traffic now reaches that pod
 ```
- 
+
 - The Service record itself holds no pod list — it's static config
   (name, selector, port).
 - When kubelet marks a pod ready, a controller (the **EndpointSlice
@@ -649,21 +667,21 @@ server, never directly):
   same as being ready for traffic — node assignment happens early,
   before the pod even starts; readiness is set later, only once the
   readiness probe passes.
- 
+
 **kubelet's three core responsibilities, summarized:**
 1. Starts containers for pods scheduled to its node.
 2. Restarts failed containers within their existing pod.
 3. Continuously reports pod/container status and a node heartbeat to the
    control plane, via the API server.
- 
+
 ---
- 
+
 ## Worker = Node
 - "Worker" and "node" mean the same machine — one that runs pods.
 - A **cluster** = the control plane + all worker nodes together.
 - Each worker node runs its own **kubelet** — one per node, not running
   inside a pod.
- 
+
 ## Placement Control: Affinity / Anti-Affinity
 - By default, the scheduler decides placement itself and tends to spread
   pods across different nodes.
@@ -671,14 +689,14 @@ server, never directly):
   nodes, or restrict them to specific nodes — called **affinity**
   (attract to certain nodes) and **anti-affinity** (keep away from each
   other or certain nodes).
- 
+
 ## `kind` — the object type field
 - Every object record in etcd carries a `kind` field saying what it is:
   `Pod`, `ReplicaSet`, `Deployment`, `Node`, `Service`, etc. This is the
   same `kind:` you write at the top of a YAML manifest.
- 
+
 ---
- 
+
 ## EKS Node Groups — how worker machines actually join the cluster
 - A **node group** is an **AWS/EKS-side concept, not a Kubernetes
   object**. It lives on the AWS side, as part of the EKS service — it is
@@ -702,7 +720,7 @@ server, never directly):
   Deployment file never mentions machines at all — it only says what to
   run and how many; which physical machines exist is decided entirely
   by the node group, a separate, one-time cluster setup step.
- 
+
 ```
    AWS / EKS side                    Kubernetes side (etcd)
  +-------------------+
@@ -717,9 +735,9 @@ server, never directly):
    EKS launches the EC2 machines for you
    (you never touch EC2 directly)
 ```
- 
+
 ---
- 
+
 ## Node Lifecycle Controller — what happens when a whole worker goes silent
 - Lives inside the **controller manager**, alongside the Deployment and
   ReplicaSet controllers. Its only job: watch every worker's heartbeat.
@@ -727,7 +745,7 @@ server, never directly):
   every few seconds (free CPU/memory + "I'm alive"), which updates that
   worker's `kind: Node` record in etcd. The controller never calls a
   kubelet directly — it only reads that record, through the API server.
- 
+
 ```
  kubelet ──pushes heartbeat──► API server ──writes──► etcd (kind: Node)
                                                            |
@@ -735,7 +753,7 @@ server, never directly):
                       (watches how stale each Node's
                        heartbeat timestamp is)
 ```
- 
+
 - If a worker's heartbeat goes stale (default ~40s), the sequence is:
   1. **Mark not ready** — the controller writes "not ready" into that
      worker's `kind: Node` record, and adds a **taint** (a "keep new pods
@@ -760,11 +778,11 @@ server, never directly):
   worker field, the **scheduler** assigns them to a healthy worker
   (possibly the replacement machine once it's joined), and that worker's
   kubelet starts them.
- 
+
 ---
- 
+
 ## kubelet — the full list of responsibilities
- 
+
 ```
           kubelet  (one per worker node, never inside a pod)
              |
@@ -777,7 +795,7 @@ Register   Start    Restart    Run       Report    Clean up
                      (local,              + per      free CPU/
                       same pod)           worker)    memory)
 ```
- 
+
 Pulling together everything kubelet does, in one place:
 1. **Registers its own worker** — on first boot, calls the API server
    to create its worker's `kind: Node` record (after an IAM/role check).
@@ -798,15 +816,15 @@ Pulling together everything kubelet does, in one place:
    and frees that worker's CPU/memory. (Exception: if the *entire*
    worker has died, nothing can clean up locally — the machine itself
    is gone.)
- 
+
 ---
- 
+
 ## How a live request actually reaches a Pod (Service + EndpointSlice + Gateway)
 A common confusion: does a real user request pass through the control
 plane / API server / etcd on its way to a pod? **No — never.** The
 control plane only holds the *configuration*; it never sits in the path
 of live traffic.
- 
+
 - A **Service** object is just a pointer/rule, stored in etcd like
   anything else: a name, a **selector** label (e.g. `app: api`), and a
   port. It does no work itself — think of the selector as a saved
@@ -828,7 +846,7 @@ of live traffic.
   copy immediately. No polling, and it never touches etcd directly —
   only ever through the API server, and only to get notified, not once
   per request.
- 
+
 ```
  EndpointSlice Controller ──writes──► etcd (via API server)
  (matches Service selector              |
@@ -841,9 +859,9 @@ of live traffic.
                               - HTTPRoute path rules
                               - EndpointSlice (ready pod IPs)
 ```
- 
+
 - **The actual request path — control plane is never touched:**
- 
+
 ```
  Internet -> Load Balancer -> Gateway -> (matches path using its
                                            in-memory HTTPRoute copy,
@@ -852,7 +870,7 @@ of live traffic.
                                            copy, e.g. round robin)
                                         -> forwards straight to that Pod
 ```
- 
+
 - So per request, the Gateway does zero lookups against etcd or the API
   server — it only reacts to a push when the pod list actually changes.
   The Service's real value is indirection: the HTTPRoute only needs to
@@ -863,9 +881,9 @@ of live traffic.
   Gateway), **kube-proxy** on that node is what spreads the call across
   the ready pods — a separate mechanism from the Gateway's own in-memory
   routing, but reading the same underlying EndpointSlice data.
- 
+
 ---
- 
+
 ## Kubernetes DNS (CoreDNS) — how one Service finds another by name
 - **The problem:** pod IPs change every time a pod is replaced, so no
   pod can hard-code another pod's IP. A Service gives a *fixed* IP, but
@@ -889,7 +907,7 @@ of live traffic.
   It never touches etcd directly, and it only needs the name + IP — not
   the selector (that stays with the Service, used only by the
   EndpointSlice controller).
- 
+
 ```
 ┌────────────┐
 │ API server │
@@ -905,13 +923,13 @@ of live traffic.
       |  keeps an in-memory table:
       |  Service name -> fixed virtual IP
 ```
- 
+
 - The Service's virtual IP itself: when the Service is created, the
   **API server** picks a free address from a reserved internal range
   and writes it into the Service record in etcd. It belongs to no
   machine or pod — it's purely virtual, and fixed for the Service's
   whole lifetime. `kube-dns`'s own IP is assigned the exact same way.
- 
+
 ### kube-proxy — what actually makes the virtual IP work
 - **kube-proxy** is a separate small program from kubelet, running on
   **every worker node**. It watches the API server for Services and
@@ -921,23 +939,23 @@ of live traffic.
 - The rule says: anything sent to this Service's virtual IP gets
   rewritten to one ready pod's real IP, picked from that Service's
   EndpointSlice.
- 
+
 ### The full pod-to-pod call, step by step (e.g. API pod → Redis)
- 
+
 ```
 [1] App pod    --asks 'redis'-->   kube-dns (CoreDNS)
                 <--Service's fixed virtual IP--
- 
+
 [2] App pod    --sends request to that virtual IP-->
- 
+
 [3] kube-proxy (on the SAME worker as the app pod)
     intercepts it via local network rules, built from
     the EndpointSlice list (pushed by the API server)
- 
+
 [4] rule rewrites destination -> a real, ready Redis pod IP
     --> request delivered; reply returns the same path
 ```
- 
+
 - **Comparing this to external/incoming traffic:** the Gateway skips
   step 1 and 2 entirely — it reads the EndpointSlice directly and never
   goes through DNS or the Service IP at all. **Pod-to-pod traffic is
@@ -948,9 +966,9 @@ of live traffic.
   rewrite — ever touches the control plane's API server per request;
   all of it runs from each component's own in-memory copy, refreshed
   only by pushes when something actually changes.
- 
+
 ---
- 
+
 ## Scaling — the Horizontal Pod Autoscaler (HPA)
 - **The problem:** a fixed replica count (e.g. 3) is either wasteful at
   low traffic or too few at peak traffic. Someone/something needs to
@@ -986,7 +1004,7 @@ of live traffic.
   alongside `app-deployment.yaml`), since the Deployment changes often
   (new image each release) while the autoscaler rarely changes — though
   both can live in one file too, separated by `---`, if you prefer.
- 
+
 ```
 kubelets (every worker)
       |  reports CPU/memory usage per pod
@@ -1003,19 +1021,19 @@ HorizontalPodAutoscaler object
       |  if under target (after a cooldown): lowers it
       v   (never below min, never above max)
 ```
- 
+
 ```
 ┌──────────────────┐                ┌──────────────────────┐         ┌────────────┐               ┌──────┐
 │ HPA object       │ -edits count-> │ Deployment           │ -owns-> │ ReplicaSet │ -owns (x N)-> │ Pods │
 │ (min/max/target) │                │ replicas: set by HPA │         │            │               │      │
 └──────────────────┘                └──────────────────────┘         └────────────┘               └──────┘
 ```
- 
+
 - **Who creates the ReplicaSet object?** Still the **Deployment** — it
   creates the ReplicaSet exactly once, on first apply, same as without
   an HPA. The HPA never creates a ReplicaSet; it only ever changes the
   replica *count* that the Deployment already owns.
- 
+
 ### The second autoscaler: scaling the workers themselves (Cluster Autoscaler)
 - **The gap the HPA alone can't fill:** the HPA only adds *pods*. If
   every worker node is already full (no free CPU/memory left), a new
@@ -1053,16 +1071,16 @@ HorizontalPodAutoscaler object
 - In short: **the HPA scales pods (within a node), the Cluster
   Autoscaler scales nodes (within a node group)** — and a `Pending`
   pod is the handoff signal between them.
- 
+
 ```
 +-------------------+            +---------------+               +----------------------+          +-------------+           +------------------+
 | Pod record        | -no room-> | Scheduler     | -watched by-> | Cluster Autoscaler   | -calls-> | AWS         | -starts-> | kubelet          |
 | created (count+1) |            | marks Pending |               | watches Pending pods |          | adds 1 node |           | registers worker |
 +-------------------+            +---------------+               +----------------------+          +-------------+           +------------------+
 ```
- 
+
 ---
- 
+
 ## CI/CD — explicitly out of scope here
 CI/CD (e.g. Bitbucket Pipelines, GitHub Actions) is **not part of
 Kubernetes** — it runs entirely outside the cluster. The pipeline
@@ -1071,9 +1089,9 @@ step typically just tells the **API server** to update a Deployment's
 image (e.g. `kubectl set image` or a new `kubectl apply`). That one API
 call is the only point where CI/CD and Kubernetes meet — everything
 before that is outside these notes.
- 
+
 ---
- 
+
 ## Topics covered
 Desired state · Pods · Deployments & ReplicaSets · Services ·
 Namespaces · ConfigMaps & Secrets · Gateway/HTTPRoute · Health probes ·
@@ -1082,4 +1100,3 @@ controller manager) · EKS Node Groups · Node Lifecycle Controller ·
 kubelet's full responsibilities · Service + EndpointSlice + Gateway
 request path · Kubernetes DNS (CoreDNS) + kube-proxy · Horizontal Pod
 Autoscaler
- 
